@@ -84,6 +84,11 @@ def main():
     rc, r = run("monitor", "--for", "2", "--msgs", "RC_CHANNELS", "--max-rate", "2", "--request", "5", timeout=6)
     chs = [m["ch"][2] for m in r if m.get("msg") == "RC_CHANNELS"]
     check("released after the stream", chs and all(c != 1800 for c in chs[-2:]), {"ch3": chs})
+    # one process: override + watch the outputs on the SAME link (as on the RPMsg tty)
+    rc, r = run("rc-override", "3=1700", "--for", "4", "--rate", "20", "--msgs", "SERVO_OUTPUT_RAW", "--max-rate", "4", timeout=10)
+    sv = [m for m in r if m.get("msg") == "SERVO_OUTPUT_RAW"]
+    check("rc-override --msgs on one link", rc == 0 and len(sv) >= 3 and any(abs(m["servo"][2] - 1500) > 50 for m in sv),
+          {"servo3": [m["servo"][2] for m in sv][:10], "counts": r[-1].get("counts")})
     rc, r = run("estop")
     check("estop -> disarmed + HOLD", rc == 0 and not r[-1]["armed"] and r[-1]["mode"] == "HOLD", r[-1])
     rc, r = run("disarm")

@@ -10,8 +10,10 @@
 //   param-set NAME VALUE                 set (in the parameter's own type), confirmed by the echo
 //   mode NAME|NUMBER                     ArduRover modes (MANUAL, HOLD, GUIDED, AUTO, ...): ACK + heartbeat
 //   arm [--force] / disarm [--force]     ACK + heartbeat; a refusal with its reason (STATUSTEXT / ACK)
-//   rc-override CH=VAL,... --for S [--rate HZ]   stream RC_CHANNELS_OVERRIDE, then release the channels;
-//                                        checked against RC_CHANNELS when the autopilot streams it
+//   rc-override CH=VAL,... --for S [--rate HZ] [--msgs A,B --max-rate HZ]   stream RC_CHANNELS_OVERRIDE, then
+//                                        release the channels; checked against RC_CHANNELS when the autopilot
+//                                        streams it; --msgs: those messages printed DURING the stream (one link:
+//                                        the RPMsg tty cannot be shared by two processes)
 //   estop                                force-disarm + HOLD, repeated until a heartbeat shows both
 //   monitor --for S [--msgs A,B,..] [--max-rate HZ] [--request HZ]   one JSON line per message, at most
 //                                        max-rate per message type; --request asks the autopilot for them
@@ -139,7 +141,7 @@ struct Opts {
     std::string cmd, endpoint = "serial:/dev/ttyRPMSG0";
     std::vector<std::string> pos;
     double timeout = 5, for_s = 0, rate = 20, max_rate = 2, request = 0;
-    bool force = false, quiet = false;
+    bool force = false, quiet = false, msgs_given = false;
     std::string msgs = "RC_CHANNELS,SERVO_OUTPUT_RAW,STATUSTEXT,HEARTBEAT,SYS_STATUS,ATTITUDE";
     int sysid = 255, compid = 190, target = -1;
 };
@@ -245,6 +247,29 @@ std::string msg_json(const mav::Frame& f) {
     return j + b + tail;
 }
 
+struct Printer {
+    std::set<std::string> want; bool all = false; double min_dt = 0; bool quiet = false;
+    std::map<uint32_t, double> last; std::map<uint32_t, uint64_t> count;
+    Printer(const std::string& msgs, double max_rate, bool q) : min_dt(max_rate > 0 ? 1.0 / max_rate : 0), quiet(q) {
+        size_t p = 0;
+        while (p <= msgs.size()) { const size_t e = msgs.find(',', p); want.insert(msgs.substr(p, e - p)); if (e == std::string::npos) break; p = e + 1; }
+        all = want.count("ALL") > 0;
+    }
+    void operator()(const mav::Frame& f) {
+        if (!all && !want.count(msg_name(f.msgid))) return;
+        ++count[f.msgid];
+        const double t = now_s();
+        if (f.msgid != mav::Statustext::ID && last.count(f.msgid) && t - last[f.msgid] < min_dt) return;   // STATUSTEXT: every one
+        last[f.msgid] = t;
+        if (!quiet) std::printf("%s\n", msg_json(f).c_str());
+    }
+    std::string counts() const {
+        std::string c = "\"counts\": {"; bool first = true;
+        for (const auto& [id, n] : count) { c += std::string(first ? "" : ", ") + jstr(msg_name(id)) + ": " + std::to_string(n); first = false; }
+        return c + "}";
+    }
+};
+
 void usage() {
     std::fprintf(stderr,
         "mavcli SUBCOMMAND [args] [--endpoint serial:/dev/ttyRPMSG0] [--sysid 255] [--compid 190] [--target SYS] [--timeout S]\n"
@@ -270,7 +295,7 @@ int main(int argc, char** argv) {
         else if (a == "--rate") val(o.rate);
         else if (a == "--max-rate") val(o.max_rate);
         else if (a == "--request") val(o.request);
-        else if (a == "--msgs" && i + 1 < argc) o.msgs = argv[++i];
+        else if (a == "--msgs" && i + 1 < argc) { o.msgs = argv[++i]; o.msgs_given = true; }
         else if (a == "--force") o.force = true;
         else if (a == "--quiet") o.quiet = true;
         else if (a == "-h" || a == "--help") { usage(); return 0; }
@@ -382,10 +407,12 @@ int main(int argc, char** argv) {
         const auto ov = frame(false);
         const double t_end = now_s() + o.for_s, period = 1.0 / o.rate;
         double next = now_s(); uint64_t sent = 0, rc_seen = 0, rc_match = 0; double cpu0 = cpu_ms(), t0 = now_s();
+        Printer show(o.msgs, o.max_rate, o.quiet || !o.msgs_given);
         bool closed = false;
         while (now_s() < t_end && !closed) {
             if (now_s() >= next) { L.send(ov); ++sent; next += period; if (next < now_s()) next = now_s() + period; }
             closed = !L.pump(std::min(t_end, next), [&](const mav::Frame& f) {
+                show(f);
                 mav::RcChannels r;
                 if (!mav::decode(f, r) || int(f.sysid) != L.target) return;
                 ++rc_seen;
@@ -405,34 +432,20 @@ int main(int argc, char** argv) {
                       100.0 * stream_cpu / std::max(1e-9, stream_s * 1e3), (unsigned long long)rc_seen, (unsigned long long)rc_match);
         // ok: the stream ran; if the autopilot streamed RC_CHANNELS, the override must have shown in it
         const bool ok = !closed && sent > 0 && (rc_seen == 0 || rc_match > 0);
-        return finish(o, L, ok, std::string(b) + (rc_seen == 0 ? ", \"note\": \"no RC_CHANNELS seen: the override is not verified\"" : ""));
+        return finish(o, L, ok, std::string(b) + (o.msgs_given ? ", " + show.counts() : std::string()) + (rc_seen == 0 ? ", \"note\": \"no RC_CHANNELS seen: the override is not verified\"" : ""));
     }
     if (o.cmd == "monitor") {
         if (o.for_s <= 0) { usage(); return 2; }
-        std::set<std::string> want; size_t p = 0;
-        while (p <= o.msgs.size()) { const size_t e = o.msgs.find(',', p); want.insert(o.msgs.substr(p, e - p)); if (e == std::string::npos) break; p = e + 1; }
-        const bool all = want.count("ALL") > 0;
+        Printer show(o.msgs, o.max_rate, o.quiet);
         if (o.request > 0)
-            for (const auto& n : want) {
+            for (const auto& n : show.want) {
                 const uint32_t id = msg_id(n);
                 if (id != UINT32_MAX && n != "STATUSTEXT") command(L, kCmdMsgInterval, float(id), float(1e6 / o.request), std::min(deadline + o.timeout, now_s() + 2));
             }
-        std::map<uint32_t, double> last; std::map<uint32_t, uint64_t> count, printed;
-        const double t_end = now_s() + o.for_s, min_dt = o.max_rate > 0 ? 1.0 / o.max_rate : 0;
+        const double t_end = now_s() + o.for_s;
         bool closed = false;
-        while (now_s() < t_end && !closed)
-            closed = !L.pump(t_end, [&](const mav::Frame& f) {
-                if (!all && !want.count(msg_name(f.msgid))) return;
-                ++count[f.msgid];
-                const double t = now_s();
-                if (f.msgid != mav::Statustext::ID && last.count(f.msgid) && t - last[f.msgid] < min_dt) return;   // STATUSTEXT: every one
-                last[f.msgid] = t; ++printed[f.msgid];
-                if (!o.quiet) std::printf("%s\n", msg_json(f).c_str());
-            });
-        std::string c = "\"counts\": {";
-        bool first = true;
-        for (const auto& [id, n] : count) { c += std::string(first ? "" : ", ") + jstr(msg_name(id)) + ": " + std::to_string(n); first = false; }
-        c += "}";
+        while (now_s() < t_end && !closed) closed = !L.pump(t_end, [&](const mav::Frame& f) { show(f); });
+        const std::string c = show.counts();
         return finish(o, L, !closed, c);
     }
     usage();

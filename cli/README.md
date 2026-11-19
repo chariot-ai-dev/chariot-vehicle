@@ -15,9 +15,11 @@ mavcli SUBCOMMAND [args] [--endpoint serial:/dev/ttyRPMSG0] [--sysid 255] [--com
   arm [--force] | disarm [--force]  -> ack, armed, reason (refusals: the STATUSTEXT, e.g. "Arm: Throttle (RC3) is not
                                        neutral"), statustext[]
   estop                             -> force-disarm + HOLD every 0.5 s until a heartbeat shows both (as the connector)
-  rc-override CH=VAL,.. --for S [--rate 20]
+  rc-override CH=VAL,.. --for S [--rate 20] [--msgs A,B --max-rate HZ]
                                     -> sent, rate_hz, stream_cpu_pct, rc_channels_seen, rc_channels_matching, released;
-                                       channels 1-18, 800-2200 us; afterwards the channels are released (3 frames)
+                                       channels 1-18, 800-2200 us; afterwards the channels are released (3 frames);
+                                       --msgs: those messages printed DURING the stream (the same link: the RPMsg tty
+                                       cannot be shared by two processes), counts in the result
   monitor --for S [--msgs RC_CHANNELS,SERVO_OUTPUT_RAW,STATUSTEXT,HEARTBEAT,SYS_STATUS,ATTITUDE|ALL] [--max-rate 2]
           [--request HZ] [--quiet]  -> one line per message {"msg": .., fields.., "sysid", "t"}, at most max-rate per
                                        type (every STATUSTEXT); --request asks the autopilot for them (MESSAGE_INTERVAL)
@@ -28,5 +30,5 @@ IPs: a static binary resolves no host names). `--sysid 255` is ArduPilot's GCS i
 SYSID_MYGCS): RC overrides are only taken from it. The link is exclusive on the RPMsg tty: do not run mavcli while the
 WC connector (MavLink node) holds /dev/ttyRPMSG0.
 
-Tested: `SITL_TEST=$PWD/test/cli/mavcli_sitl.py INSTANCE=3 test/sitl/run_sitl.sh` (ArduRover SITL, 22 checks, also
+Tested: `SITL_TEST=$PWD/test/cli/mavcli_sitl.py INSTANCE=3 test/sitl/run_sitl.sh` (ArduRover SITL, 23 checks, also
 the aarch64 binary under qemu-aarch64-static). CPU on an x86 host: 0.12 % of a core while streaming overrides at 20 Hz.
