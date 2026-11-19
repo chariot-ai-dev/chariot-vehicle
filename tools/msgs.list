@@ -12,6 +12,7 @@ GLOBAL_POSITION_INT           up
 SERVO_OUTPUT_RAW              up
 NAV_CONTROLLER_OUTPUT         up
 RC_CHANNELS                   up
+RC_CHANNELS_OVERRIDE          down
 VFR_HUD                       up
 COMMAND_LONG                  down
 COMMAND_ACK                   up

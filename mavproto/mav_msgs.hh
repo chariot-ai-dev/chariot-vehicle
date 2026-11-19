@@ -563,6 +563,80 @@ struct RcChannels {
     }
 };
 
+struct RcChannelsOverride {
+    static constexpr uint32_t ID = 70;
+    static constexpr uint8_t CRC_EXTRA = 124;
+    static constexpr uint8_t LEN = 38;
+    static constexpr uint8_t MIN_LEN = 18;
+    static constexpr const char* NAME = "RC_CHANNELS_OVERRIDE";
+    uint8_t target_system = 0;
+    uint8_t target_component = 0;
+    uint16_t chan1_raw = 0;
+    uint16_t chan2_raw = 0;
+    uint16_t chan3_raw = 0;
+    uint16_t chan4_raw = 0;
+    uint16_t chan5_raw = 0;
+    uint16_t chan6_raw = 0;
+    uint16_t chan7_raw = 0;
+    uint16_t chan8_raw = 0;
+    uint16_t chan9_raw = 0;
+    uint16_t chan10_raw = 0;
+    uint16_t chan11_raw = 0;
+    uint16_t chan12_raw = 0;
+    uint16_t chan13_raw = 0;
+    uint16_t chan14_raw = 0;
+    uint16_t chan15_raw = 0;
+    uint16_t chan16_raw = 0;
+    uint16_t chan17_raw = 0;
+    uint16_t chan18_raw = 0;
+    void pack(uint8_t* p) const {
+        std::memcpy(p + 0, &chan1_raw, 2);
+        std::memcpy(p + 2, &chan2_raw, 2);
+        std::memcpy(p + 4, &chan3_raw, 2);
+        std::memcpy(p + 6, &chan4_raw, 2);
+        std::memcpy(p + 8, &chan5_raw, 2);
+        std::memcpy(p + 10, &chan6_raw, 2);
+        std::memcpy(p + 12, &chan7_raw, 2);
+        std::memcpy(p + 14, &chan8_raw, 2);
+        std::memcpy(p + 16, &target_system, 1);
+        std::memcpy(p + 17, &target_component, 1);
+        std::memcpy(p + 18, &chan9_raw, 2);
+        std::memcpy(p + 20, &chan10_raw, 2);
+        std::memcpy(p + 22, &chan11_raw, 2);
+        std::memcpy(p + 24, &chan12_raw, 2);
+        std::memcpy(p + 26, &chan13_raw, 2);
+        std::memcpy(p + 28, &chan14_raw, 2);
+        std::memcpy(p + 30, &chan15_raw, 2);
+        std::memcpy(p + 32, &chan16_raw, 2);
+        std::memcpy(p + 34, &chan17_raw, 2);
+        std::memcpy(p + 36, &chan18_raw, 2);
+    }
+    static RcChannelsOverride unpack(const uint8_t* p) {
+        RcChannelsOverride m;
+        std::memcpy(&m.chan1_raw, p + 0, 2);
+        std::memcpy(&m.chan2_raw, p + 2, 2);
+        std::memcpy(&m.chan3_raw, p + 4, 2);
+        std::memcpy(&m.chan4_raw, p + 6, 2);
+        std::memcpy(&m.chan5_raw, p + 8, 2);
+        std::memcpy(&m.chan6_raw, p + 10, 2);
+        std::memcpy(&m.chan7_raw, p + 12, 2);
+        std::memcpy(&m.chan8_raw, p + 14, 2);
+        std::memcpy(&m.target_system, p + 16, 1);
+        std::memcpy(&m.target_component, p + 17, 1);
+        std::memcpy(&m.chan9_raw, p + 18, 2);
+        std::memcpy(&m.chan10_raw, p + 20, 2);
+        std::memcpy(&m.chan11_raw, p + 22, 2);
+        std::memcpy(&m.chan12_raw, p + 24, 2);
+        std::memcpy(&m.chan13_raw, p + 26, 2);
+        std::memcpy(&m.chan14_raw, p + 28, 2);
+        std::memcpy(&m.chan15_raw, p + 30, 2);
+        std::memcpy(&m.chan16_raw, p + 32, 2);
+        std::memcpy(&m.chan17_raw, p + 34, 2);
+        std::memcpy(&m.chan18_raw, p + 36, 2);
+        return m;
+    }
+};
+
 struct VfrHud {
     static constexpr uint32_t ID = 74;
     static constexpr uint8_t CRC_EXTRA = 20;
@@ -1304,6 +1378,7 @@ inline constexpr MsgInfo kMsgs[] = {
     {36, 222, 37, 21, "SERVO_OUTPUT_RAW"},
     {62, 183, 26, 26, "NAV_CONTROLLER_OUTPUT"},
     {65, 118, 42, 42, "RC_CHANNELS"},
+    {70, 124, 38, 18, "RC_CHANNELS_OVERRIDE"},
     {74, 20, 20, 20, "VFR_HUD"},
     {76, 152, 33, 33, "COMMAND_LONG"},
     {77, 143, 10, 3, "COMMAND_ACK"},
