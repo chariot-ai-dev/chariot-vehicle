@@ -1,0 +1,6 @@
+# the chair's sensor set: no compass, yaw from GPS velocity (the ai64 board's defaults.parm)
+COMPASS_ENABLE   0
+COMPASS_USE      0
+COMPASS_USE2     0
+COMPASS_USE3     0
+EK3_SRC1_YAW     8

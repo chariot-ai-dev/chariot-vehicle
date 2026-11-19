@@ -1,0 +1,16 @@
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "mavproto",
+    hdrs = ["mav_frame.hh", "mav_msgs.hh"],
+    copts = ["-std=c++17"],
+)
+
+cc_test(
+    name = "frame_test",
+    srcs = ["frame_test.cc", "golden_frames.hh", "//:test/check.hh"],
+    copts = ["-std=c++17", "-Wall", "-Wextra"],
+    deps = [":mavproto"],
+)

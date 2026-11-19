@@ -1,0 +1,9 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary")
+
+# The SITL test: started by run_sitl.sh (it needs an ArduRover SITL binary), not a `bazel test`.
+cc_binary(
+    name = "sitl_test",
+    srcs = ["sitl_test.cc"],
+    copts = ["-std=c++17", "-Wall", "-Wextra"],
+    deps = ["//mavcore"],
+)

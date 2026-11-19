@@ -1,0 +1,24 @@
+# the MAVLink messages the connector terminates (name; a comment after it)
+HEARTBEAT                     both
+SYS_STATUS                    up
+SYSTEM_TIME                   up
+PARAM_REQUEST_READ            down
+PARAM_VALUE                   up
+PARAM_SET                     down
+GPS_RAW_INT                   up
+ATTITUDE                      up
+LOCAL_POSITION_NED            up
+GLOBAL_POSITION_INT           up
+SERVO_OUTPUT_RAW              up
+NAV_CONTROLLER_OUTPUT         up
+RC_CHANNELS                   up
+VFR_HUD                       up
+COMMAND_LONG                  down
+COMMAND_ACK                   up
+SET_POSITION_TARGET_LOCAL_NED down
+POSITION_TARGET_LOCAL_NED     up
+TIMESYNC                      both
+BATTERY_STATUS                up
+AUTOPILOT_VERSION             up
+EKF_STATUS_REPORT             up
+STATUSTEXT                    up

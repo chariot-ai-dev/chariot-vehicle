@@ -1,0 +1,239 @@
+// mavlink: the MAVLink connector to ArduPilot (ArduRover on the BeagleBone AI-64's R5F, or SITL).
+// Design: chariot_ws docs/WC-DESIGN.md (sections 2 and 3). The protocol and the rules live in two
+// libraries without Theia (//mavproto, //mavcore: mavcore::Terminator); the two nodes below wrap them:
+//   MavLink (runnable) owns the byte channel (serial:/dev/ttyRPMSG0 on the board, tcp/udp for SITL),
+//   MavCtrl (atomic)   terminates the protocol: state up, commands down, arm / mode, the failsafe rules.
+// Frames on the Theia side: ENU, v forward, omega + left (the contracts' conventions); the conversion to
+// MAVLink's NED is in mavcore, once.
+package system.mavlink
+
+import system.contracts.*      // EgoStateFeed (out), AckermannCmdFeed (in)
+
+// ---- the command (down) ------------------------------------------------------------------------------
+// The twist form of the drive command. Accepted beside the contracts' AckermannCmd (which is converted
+// with the `wheelbase` parameter); the newest of either is the command. seq is monotone: older ones are
+// dropped. Rule 1: no new command for 300 ms = zero velocity, for 1 s = HOLD and a new engage is needed.
+message MavDriveCmd {
+    uint64 ts_ms
+    float  v                        // m/s, forward
+    float  omega                    // rad/s, + left
+    uint32 seq
+}
+interface senderReceiver MavDriveCmdFeed {
+    data MavDriveCmd cmd
+}
+
+// ---- the state (up) ----------------------------------------------------------------------------------
+enum MavLinkState {
+    MAV_LINK_DOWN  = 0              // no autopilot heartbeat
+    MAV_LINK_SYNC  = 1              // heartbeat seen, streams requested
+    MAV_LINK_UP    = 2
+    MAV_LINK_STALE = 3              // no heartbeat for 1.5 s
+}
+enum MavDriveState {
+    MAV_DRIVE_IDLE     = 0          // no setpoints
+    MAV_DRIVE_ENGAGING = 1          // GUIDED requested
+    MAV_DRIVE_ACTIVE   = 2          // commands flow as GUIDED velocity setpoints
+    MAV_DRIVE_ZEROING  = 3          // the command is stale: zero velocity streamed
+    MAV_DRIVE_YIELDED  = 4          // the autopilot left GUIDED without our request (operator, failsafe)
+    MAV_DRIVE_ESTOP    = 5          // zero + HOLD + disarm, latched until RELEASE
+}
+
+// The vehicle as ArduPilot reports it. 10 Hz.
+message MavState {
+    uint64 ts_ms                    // CLOCK_MONOTONIC of this sample, ms
+    uint32 boot_ms                  // the autopilot's time_boot_ms of the newest attitude
+    MavLinkState link
+    uint32 mode                     // ArduRover's mode number (0 MANUAL, 4 HOLD, 15 GUIDED, ...)
+    string mode_name [max_size:16]
+    bool   armed
+    uint32 system_status            // MAV_STATE
+    // the EKF (EKF_STATUS_REPORT)
+    uint32 ekf_flags
+    bool   ekf_position_ok          // horizontal absolute position, not constant-position mode
+    float  ekf_vel_var
+    float  ekf_pos_var
+    // attitude, rad and rad/s, NED / FRD as ArduPilot sends them
+    float  roll
+    float  pitch
+    float  yaw
+    float  rollspeed
+    float  pitchspeed
+    float  yawspeed
+    // position
+    double lat                      // deg
+    double lon
+    float  alt                      // m, AMSL
+    uint32 gps_fix                  // GPS_FIX_TYPE
+    uint32 gps_sats
+    float  gps_hdop
+    // power
+    float  battery_v
+    float  battery_a
+    sint32 battery_pct              // -1: unknown
+    // sensors (SYS_STATUS bit masks)
+    uint32 sensors_present
+    uint32 sensors_enabled
+    uint32 sensors_health
+    // the operator's sticks and the two motor outputs, us (rule 6; the record)
+    uint32 rc_channels              // channels the receiver reports (0: no receiver)
+    repeated uint32 rc [max_count:8]
+    uint32 rc_rssi
+    repeated uint32 servo [max_count:4]
+    bool   sticks_neutral
+}
+interface senderReceiver MavStateFeed {
+    data MavState state
+}
+
+// The link and the drive state with the counters. 2 Hz and on every change of link or drive.
+message MavHealth {
+    uint64 ts_ms
+    MavLinkState  link
+    MavDriveState drive
+    bool   transport_open           // the device / socket is open
+    uint32 hb_age_ms                // age of the autopilot's last heartbeat
+    uint64 rx_frames
+    uint64 rx_crc_errors
+    uint64 rx_seq_gaps
+    uint64 rx_unknown
+    uint64 rx_dropped_bytes
+    uint64 tx_frames
+    uint64 setpoints
+    uint64 clamped                  // commands outside v_max / omega_max (rule 7)
+    uint64 ack_timeouts
+    uint64 reopens
+    uint32 last_reason              // MavEventKind of the last transition that stopped or refused driving
+    string last_reason_name [max_size:20]
+}
+interface senderReceiver MavHealthFeed {
+    data MavHealth health
+}
+
+enum MavEventKind {
+    MAV_EV_LINK_SYNC      = 0
+    MAV_EV_LINK_UP        = 1
+    MAV_EV_LINK_STALE     = 2       // rule 2: the arbiter must take this as an e-stop request
+    MAV_EV_LINK_DOWN      = 3
+    MAV_EV_MODE           = 4       // code = the new mode
+    MAV_EV_ARMED          = 5
+    MAV_EV_DISARMED       = 6
+    MAV_EV_ENGAGED        = 7
+    MAV_EV_CMD_STALE      = 8       // rule 1
+    MAV_EV_CMD_HOLD       = 9       // rule 1
+    MAV_EV_YIELD_MODE     = 10      // rule 4: the arbiter must take the three YIELDs as an override
+    MAV_EV_YIELD_DISARMED = 11
+    MAV_EV_YIELD_STICKS   = 12      // rule 6
+    MAV_EV_ESTOP          = 13
+    MAV_EV_RELEASED       = 14
+    MAV_EV_ACK            = 15      // code = MAV_CMD, value = MAV_RESULT
+    MAV_EV_ACK_TIMEOUT    = 16      // code = MAV_CMD
+    MAV_EV_STATUSTEXT     = 17      // value = severity, text
+    MAV_EV_CLAMPED        = 18
+}
+message MavEvent {
+    uint64 ts_ms
+    MavEventKind kind
+    string name [max_size:20]
+    uint32 code
+    sint32 value
+    string text [max_size:64]
+}
+interface senderReceiver MavEventFeed {
+    data MavEvent event
+}
+
+// ---- requests ----------------------------------------------------------------------------------------
+enum MavRequestKind {
+    MAV_REQ_STATUS    = 0
+    MAV_REQ_SET_MODE  = 1           // mode = HOLD (4), GUIDED (15) or MANUAL (0); nothing else is accepted
+    MAV_REQ_ARM       = 2           // rule 5; never forced
+    MAV_REQ_DISARM    = 3           // always sent
+    MAV_REQ_ENGAGE    = 4           // armed + EKF position: GUIDED, then commands flow
+    MAV_REQ_DISENGAGE = 5           // zero, HOLD
+    MAV_REQ_ESTOP     = 6           // zero, HOLD, forced disarm; latched
+    MAV_REQ_RELEASE   = 7           // ESTOP / YIELDED -> IDLE
+}
+enum MavRefuse {
+    MAV_OK               = 0
+    MAV_REFUSE_LINK      = 1
+    MAV_REFUSE_MODE      = 2
+    MAV_REFUSE_NOT_ARMED = 3
+    MAV_REFUSE_EKF       = 4
+    MAV_REFUSE_FAILSAFE  = 5
+    MAV_REFUSE_CMD_NOT_ZERO = 6
+    MAV_REFUSE_STICKS    = 7
+    MAV_REFUSE_ESTOP     = 8
+    MAV_REFUSE_BUSY      = 9
+    MAV_REFUSE_UNKNOWN_REQUEST = 10
+}
+message MavRequest {
+    MavRequestKind kind
+    uint32 mode                     // SET_MODE
+    string source [max_size:16]     // who asks, for the record
+}
+// The answer says whether the request was accepted and SENT; the autopilot's answer follows as a
+// MavEvent (ACK, MODE, ARMED, ENGAGED) and in MavState.
+message MavReply {
+    MavRefuse refuse
+    string reason [max_size:20]
+    MavLinkState  link
+    MavDriveState drive
+    uint32 mode
+    bool   armed
+    bool   ekf_position_ok
+}
+interface clientServer MavCtlIf {
+    operation Request(in p: MavRequest) returns MavReply
+}
+
+// ---- nodes -------------------------------------------------------------------------------------------
+// The terminator. A 10 ms timer runs mavcore::Terminator::tick (heartbeat, link timeouts, the setpoint
+// stream at 20 Hz, command freshness, acknowledgements). EgoState goes out with every new position
+// sample while the EKF reports a position; no EgoState = no position (consumers apply their stale rules).
+node atomic MavCtrl {
+    tipc type=0xD07D2601 instance=0
+    requires_timers
+    reporting = true
+    tag = "MavC"
+    ports {
+        server   ctl        provides MavCtlIf
+        receiver cmd_in     requires MavDriveCmdFeed
+        receiver ack_in     requires AckermannCmdFeed
+        sender   ego_out    provides EgoStateFeed
+        sender   state_out  provides MavStateFeed
+        sender   health_out provides MavHealthFeed
+        sender   event_out  provides MavEventFeed
+    }
+    params {
+        endpoint       : string = "serial:/dev/ttyRPMSG0"   // SITL: tcp:127.0.0.1:5760
+        sysid          : uint32 = 1       // our identity: the vehicle's system id ...
+        compid         : uint32 = 191     // ... as an onboard computer
+        v_max          : float  = 1.0     // m/s     (rule 7)
+        omega_max      : float  = 1.0     // rad/s
+        accel_max      : float  = 1.0     // m/s^2
+        decel_max      : float  = 2.5     // m/s^2
+        alpha_max      : float  = 3.0     // rad/s^2
+        wheelbase      : float  = 0.6     // m, the virtual wheelbase of the AckermannCmd conversion
+        cmd_fresh_ms   : uint32 = 300     // rule 1
+        cmd_hold_ms    : uint32 = 1000
+        stale_ms       : uint32 = 1500    // rule 2
+        down_ms        : uint32 = 5000
+        rc_steer_ch    : uint32 = 1       // RCMAP
+        rc_thr_ch      : uint32 = 3
+        rc_deadband    : uint32 = 60      // us
+        arm_needs_position : bool = false
+        accept_ackermann   : bool = true  // false: only MavDriveCmd is a command
+        hz_attitude    : float  = 25.0    // stream rates requested from ArduPilot
+        hz_local_pos   : float  = 25.0
+        state_hz       : float  = 10.0    // MavState
+    }
+}
+
+// The byte channel: opens `endpoint` (MavCtrl's parameter), reads, hands the bytes to MavCtrl, reopens
+// the device after an error (1 s between attempts). No ports: MavCtrl owns all Theia communication.
+node runnable MavLink {
+    tipc type=0xD07D2602 instance=0
+    tag = "MavL"
+    ports { }
+}
