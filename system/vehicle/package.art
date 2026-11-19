@@ -192,8 +192,15 @@ interface clientServer MavCtlIf {
     operation Request(in p: MavRequest) returns MavReply
 }
 // The same requests as a feed (the arbiter's path: no RPC between nodes); answered on event_out (REPLY).
+// Its OWN message type: Theia's mux keeps one entry per message type and node, so a type that is both a
+// call request and a receiver's data silently turns the call into a cast (it never answers).
+message MavRequestCast {
+    MavRequestKind kind
+    uint32 mode
+    string source [max_size:16]
+}
 interface senderReceiver MavRequestFeed {
-    data MavRequest req
+    data MavRequestCast req
 }
 
 // ---- nodes -------------------------------------------------------------------------------------------

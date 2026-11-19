@@ -82,7 +82,7 @@ void MavCtrl::init(MavCtrlState& s) {
 
     pg_join<MavDriveCmd>();
     pg_join<AckermannCmd>();
-    pg_join<MavRequest>();
+    pg_join<MavRequestCast>();
     {
         auto& hub = MavHub::instance();
         std::lock_guard<std::mutex> l(hub.mu);
@@ -182,11 +182,11 @@ void MavCtrl::handle_cast(const AckermannCmd& msg, MavCtrlState& s) {
 }
 
 namespace {
-mavcore::Refuse apply(mavcore::Terminator& t, const MavRequest& req) {
+mavcore::Refuse apply(mavcore::Terminator& t, int kind, uint32_t mode) {
     const uint64_t now = now_ms();
-    switch (static_cast<int>(req.kind)) {
+    switch (kind) {
         case 0: return mavcore::Refuse::OK;                      // STATUS
-        case 1: return t.set_mode(req.mode, now);                // SET_MODE
+        case 1: return t.set_mode(mode, now);                    // SET_MODE
         case 2: return t.arm(now);                               // ARM
         case 3: return t.disarm(now);                            // DISARM
         case 4: return t.engage(now);                            // ENGAGE
@@ -198,9 +198,9 @@ mavcore::Refuse apply(mavcore::Terminator& t, const MavRequest& req) {
 }
 }  // namespace
 
-void MavCtrl::handle_cast(const MavRequest& req, MavCtrlState& s) {
+void MavCtrl::handle_cast(const MavRequestCast& req, MavCtrlState& s) {
     if (!s.term) return;
-    const mavcore::Refuse why = apply(*s.term, req);
+    const mavcore::Refuse why = apply(*s.term, static_cast<int>(req.kind), req.mode);
     MavEvent m{};
     m.ts_ms = now_ms();
     m.kind = static_cast<decltype(m.kind)>(21);                  // MAV_EV_REPLY
@@ -217,7 +217,7 @@ MavReply MavCtrl::handle_call(const MavRequest& req, MavCtrlState& s) {
     MavReply r{};
     if (!s.term) { r.refuse = static_cast<decltype(r.refuse)>(1); put(r.reason, "LINK"); return r; }
     auto& t = *s.term;
-    const mavcore::Refuse why = apply(t, req);
+    const mavcore::Refuse why = apply(t, static_cast<int>(req.kind), req.mode);
     fill_reply(r, why, t);
     if (static_cast<int>(req.kind) != 0)
         std::fprintf(stderr, "[%s] request %d mode %u from '%s' -> %s\n", kNodeName, static_cast<int>(req.kind),

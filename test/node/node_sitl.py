@@ -45,6 +45,10 @@ FEEDS = {                                            # name -> (art package, wir
     "ego":    ("system.contracts", "system_contracts_EgoState"),
 }
 CMD_WIRE = "system_mavlink_MavDriveCmd"
+REQ_WIRE = "system_mavlink_MavRequestCast"              # req_in: the requests as a feed, answered by a REPLY event
+REFUSE = {0: "OK", 1: "LINK", 2: "MODE", 3: "NOT_ARMED", 4: "EKF", 5: "FAILSAFE", 6: "CMD_NOT_ZERO",
+          7: "STICKS", 8: "ESTOP", 9: "BUSY", 10: "UNKNOWN_REQUEST", 11: "STALE_DATA"}
+EV_REPLY = 21
 
 
 class Rig:
@@ -80,6 +84,11 @@ class Rig:
         if int(rep.get("status", 1)) != 0 or not int(rep.get("group_type", 0)):
             raise RuntimeError("cannot resolve the pg group %s: %s" % (CMD_WIRE, rep))
         self.cmd_group = int(rep["group_type"])
+        rep = self.pg._sup_join_call(REQ_WIRE, join=False)
+        if int(rep.get("status", 1)) != 0 or not int(rep.get("group_type", 0)):
+            raise RuntimeError("cannot resolve the pg group %s: %s" % (REQ_WIRE, rep))
+        self.req_group = int(rep["group_type"])
+        self.req_cls = self.ctx.codec._message_class("system.mavlink", REQ_WIRE)
         self.cmd_sock = socket.socket(socket.AF_TIPC, socket.SOCK_RDM)
         self.cmd_seq = 0
         self.cmd_sent = 0
@@ -112,9 +121,35 @@ class Rig:
             self.probe.stop()
 
     # ---- requests ----
+    via_feed = False                                 # the fallback when the call path does not answer
+    _nreq = 0
+
     def request(self, kind: str, mode: int = 0, timeout: float = 3.0) -> dict:
+        if self.via_feed:
+            # req_in + the REPLY event; link / drive / mode / armed come from the feeds a moment later
+            Rig._nreq += 1
+            src = "ns%d-%d" % (os.getpid() % 10000, Rig._nreq)
+            mark = self.ev_mark()
+            self.request_feed(kind, mode, src)
+            ev = self.wait(lambda: [x for x in self.ev_since(mark) if x[1].kind == EV_REPLY and
+                                    x[1].text == src][:1], timeout, 0.002)
+            if not ev:
+                raise TimeoutError("no REPLY event for %s on req_in in %.1f s" % (kind, timeout))
+            time.sleep(0.15)
+            h, st = self.last("health"), self.last("state")
+            return {"refuse": ev[0][1].value, "reason": ev[0][1].name, "link": h.link if h else None,
+                    "drive": h.drive if h else None, "mode": st.mode if st else None,
+                    "armed": st.armed if st else None, "ekf_position_ok": st.ekf_position_ok if st else None}
         return self.probe.call(self.target, "Request", timeout=timeout, kind=REQ[kind], mode=mode,
                                source="node_sitl")
+
+    def request_feed(self, kind: str, mode: int = 0, source: str = "node_sitl"):
+        """The same request published on MavRequestFeed (req_in); the answer is a MavEvent REPLY."""
+        pb = self.req_cls(kind=REQ[kind], mode=mode, source=source).SerializeToString()
+        W = self.wire
+        hdr = W.Header(msg_type=W.MSG_GEN_CAST, proto_len=len(pb), service_id=W.service_id(REQ_WIRE),
+                       timestamp_ns=time.time_ns())
+        self.cmd_sock.sendto(hdr.pack() + pb, (socket.TIPC_ADDR_NAMESEQ, self.req_group, 0, 0xFFFFFFFF))
 
     # ---- feeds ----
     def last(self, name):
@@ -306,24 +341,52 @@ def main() -> int:
 def run(rig: Rig, rep: Report, a, t_sub: float, T0: float) -> int:
     # ---- 1. Request(STATUS) ------------------------------------------------------------------------
     r, t = None, time.monotonic()
-    for _ in range(20):
+    for _ in range(4):
         try:
-            r = rig.request("STATUS")
+            r = rig.request("STATUS", timeout=2.0)
             break
         except Exception as e:                       # noqa: BLE001
             err = e
             time.sleep(0.5)
     if r is None:
-        rep.add("Request(STATUS) answers", False, "no reply: %r" % (err,))
-        rep.table()
-        return 1
-    t1 = time.monotonic()
-    rig.request("STATUS")
-    rep.add("Request(STATUS) answers", r.get("reason") == "OK" and r.get("refuse") == 0,
-            "%s; round trip %.1f ms" % (fmt_reply(r), (time.monotonic() - t1) * 1e3))
-    r = rig.probe.call(rig.target, "Request", kind=99, source="node_sitl")
-    rep.add("unknown request refused", r.get("refuse") == 10 and r.get("reason") == "UNKNOWN_REQUEST",
-            "kind=99 -> refuse=%s %s" % (r.get("refuse"), r.get("reason")))
+        rig.wait(lambda: rig.last("health"), 5.0)
+        mark = rig.ev_mark()
+        try:
+            rig.probe.reset_clients()
+            rig.probe.call(rig.target, "Request", timeout=1.0, kind=0, source="callpath")
+        except Exception:                            # noqa: BLE001
+            pass
+        stray = rig.wait(lambda: [x for x in rig.ev_since(mark) if x[1].kind == EV_REPLY and
+                                  x[1].text == "callpath"][:1], 1.0)
+        rep.add("Request(STATUS) answers", False, "no reply: %r; the CALL was %s; the remaining steps send their "
+                "requests on req_in (MavRequestFeed)" % (err, "handled as a CAST (a REPLY event with our source "
+                                                          "came back on event_out)" if stray else "not seen"))
+        Rig.via_feed = True
+        try:
+            rig.request("STATUS")
+        except Exception as e:                       # noqa: BLE001
+            rep.add("req_in fallback", False, "%r" % (e,))
+            rep.table()
+            return 1
+    else:
+        t1 = time.monotonic()
+        rig.request("STATUS")
+        rep.add("Request(STATUS) answers", r.get("reason") == "OK" and r.get("refuse") == 0,
+                "%s; round trip %.1f ms" % (fmt_reply(r), (time.monotonic() - t1) * 1e3))
+        r = rig.probe.call(rig.target, "Request", kind=99, source="node_sitl")
+        rep.add("unknown request refused", r.get("refuse") == 10 and r.get("reason") == "UNKNOWN_REQUEST",
+                "kind=99 -> refuse=%s %s" % (r.get("refuse"), r.get("reason")))
+
+    mark = rig.ev_mark()
+    t = time.monotonic()
+    rig.request_feed("STATUS", source="feed-%d" % os.getpid())
+    ev = rig.wait(lambda: [x for x in rig.ev_since(mark) if x[1].kind == EV_REPLY and
+                           x[1].text == "feed-%d" % os.getpid()][:1], 2.0)
+    e = ev[0][1] if ev else None
+    rep.add("req_in STATUS -> REPLY event", bool(e) and e.code == 0 and e.value == 0 and e.name == "OK",
+            ("MavEvent kind=%d code=%d value=%d (%s) name=%s text=%s after %.1f ms" % (
+                e.kind, e.code, e.value, REFUSE.get(e.value), e.name, e.text, (ev[0][0] - t) * 1e3))
+            if e else "no REPLY event in 2 s")
 
     # ---- 2. the link -------------------------------------------------------------------------------
     h = rig.wait_last("health", lambda m: m.link == 2, 40.0)
@@ -596,12 +659,18 @@ def run(rig: Rig, rep: Report, a, t_sub: float, T0: float) -> int:
                 r_arm.get("refuse"), r_arm.get("reason"), r_eng.get("reason"), r_mode.get("reason"), sl.armed,
                 sl.mode_name))
     mark = rig.ev_mark()
-    r = rig.request("RELEASE")
+    t, rel = time.monotonic(), []
+    while True:                                      # refused (ESTOP) until a heartbeat shows disarmed + HOLD
+        r = rig.request("RELEASE")
+        rel.append(r.get("reason"))
+        if r.get("reason") == "OK" or time.monotonic() - t > 5.0:
+            break
+        time.sleep(0.25)
     ev = rig.wait_event(mark, "RELEASED", 1.0)
     hh = rig.wait_last("health", lambda m: m.drive == 0, 1.5)
     rep.add("RELEASE -> IDLE", r.get("reason") == "OK" and r.get("drive") == 0 and bool(ev) and bool(hh),
-            "reply drive=%s; event RELEASED %s; MavHealth drive=%s" % (
-                DRIVE.get(r.get("drive")), "seen" if ev else "MISSING", DRIVE.get(rig.last("health").drive)))
+            "replies %s; drive=%s; event RELEASED %s; MavHealth drive=%s" % (
+                ",".join(rel), DRIVE.get(r.get("drive")), "seen" if ev else "MISSING", DRIVE.get(rig.last("health").drive)))
 
     # ---- 14. the autopilot dies and comes back -----------------------------------------------------
     if not a.sitl_ctl:
@@ -663,9 +732,9 @@ def run(rig: Rig, rep: Report, a, t_sub: float, T0: float) -> int:
 
     hl = rig.last("health")
     print("counters at the end: rx_frames=%d crc_errors=%d seq_gaps=%d unknown=%d dropped_bytes=%d tx_frames=%d "
-          "setpoints=%d clamped=%d ack_timeouts=%d reopens=%d; received: %s; %.0f s" % (
+          "tx_dropped=%d setpoints=%d clamped=%d ack_timeouts=%d reopens=%d; received: %s; %.0f s" % (
               hl.rx_frames, hl.rx_crc_errors, hl.rx_seq_gaps, hl.rx_unknown, hl.rx_dropped_bytes, hl.tx_frames,
-              hl.setpoints, hl.clamped, hl.ack_timeouts, hl.reopens,
+              hl.tx_dropped_frames, hl.setpoints, hl.clamped, hl.ack_timeouts, hl.reopens,
               ", ".join("%s %d" % (k, rig.n(k)) for k in FEEDS), time.monotonic() - T0))
     c = rep.table()
     strict_skip = c["SKIP"] and (a.fresh and a.sitl_ctl)
