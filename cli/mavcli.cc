@@ -15,6 +15,17 @@
 //                                        streams it; --msgs: those messages printed DURING the stream (one link:
 //                                        the RPMsg tty cannot be shared by two processes)
 //   estop                                force-disarm + HOLD, repeated until a heartbeat shows both
+//   session [--msgs A,B,..] [--max-rate HZ]   ONE process, one link, for scripts: commands as JSON lines on stdin,
+//                                        results (with the command's "id") and messages as JSON lines on stdout:
+//     {"id":1,"cmd":"param-get","name":"CRUISE_SPEED"}      {"id":2,"cmd":"param-set","name":..,"value":1.5}
+//     {"id":3,"cmd":"mode","mode":"GUIDED"}                 {"id":4,"cmd":"arm"} / "disarm" (+ "force":true)
+//     {"id":5,"cmd":"rc","ch":{"1":1500,"3":1900},"rate":20}   stream until the next rc command (applied at once)
+//     {"id":6,"cmd":"rc","ch":null}  stop sending (radio silent)   {"cmd":"rc","ch":{..},"release":true} sends
+//                                        the release frames for those channels and stops
+//     {"id":7,"cmd":"estop"}  {"id":8,"cmd":"status"}  {"cmd":"quit"}   optional "timeout" (s) per command
+//     {"id":9,"cmd":"interval","msg":"SERVO_OUTPUT_RAW","hz":4}   ask the autopilot to stream a message
+//     One command at a time (queued in order); rc, status and quit are immediate. stdin closing = quit after the
+//     queue. Messages: --msgs (default HEARTBEAT,STATUSTEXT,ATTITUDE,SYS_STATUS), at most --max-rate per type.
 //   monitor --for S [--msgs A,B,..] [--max-rate HZ] [--request HZ]   one JSON line per message, at most
 //                                        max-rate per message type; --request asks the autopilot for them
 // Endpoints (mavcore Transport): serial:DEV[:baud], tcp:host:port, udp:port, udpout:host:port.
@@ -37,6 +48,12 @@
 #include <set>
 #include <string>
 #include <vector>
+
+#include <deque>
+#include <fcntl.h>
+#include <nlohmann/json.hpp>
+#include <poll.h>
+#include <unistd.h>
 
 #include "mavcore/transport.hh"
 #include "mavproto/mav_frame.hh"
@@ -116,23 +133,27 @@ struct Link {
                 continue;
             }
             empty_fast = 0;
-            parser.feed(buf, size_t(k), [&](const mav::Frame& f) {
-                ++rx;
-                if (f.msgid == mav::Heartbeat::ID) {
-                    mav::Heartbeat h; mav::decode(f, h);
-                    // an autopilot (not a GCS / onboard computer: type 6 GCS, 18 onboard controller; autopilot 8 = none)
-                    if (h.autopilot != 8 && h.type != 6 && h.type != 18 && (target < 0 || f.sysid == target)) {
-                        if (target < 0) target = f.sysid;
-                        tcomp = f.compid; hb = h; hb_time = now_s();
-                    }
-                }
-                if (f.msgid == mav::Statustext::ID && (target < 0 || f.sysid == target)) {
-                    mav::Statustext s; mav::decode(f, s); statustexts.push_back(cstr(s.text.data(), s.text.size()));
-                }
-                on_frame(f);
-            });
+            feed(buf, size_t(k), on_frame);
             return true;   // the caller re-checks its condition after every batch
         }
+    }
+    // bytes from the link: frames decoded, the autopilot's heartbeat and texts tracked, each frame to on_frame
+    template <class F> void feed(const uint8_t* buf, size_t k, F&& on_frame) {
+        parser.feed(buf, k, [&](const mav::Frame& f) {
+            ++rx;
+            if (f.msgid == mav::Heartbeat::ID) {
+                mav::Heartbeat h; mav::decode(f, h);
+                // an autopilot (not a GCS / onboard computer: type 6 GCS, 18 onboard controller; autopilot 8 = none)
+                if (h.autopilot != 8 && h.type != 6 && h.type != 18 && (target < 0 || f.sysid == target)) {
+                    if (target < 0) target = f.sysid;
+                    tcomp = f.compid; hb = h; hb_time = now_s();
+                }
+            }
+            if (f.msgid == mav::Statustext::ID && (target < 0 || f.sysid == target)) {
+                mav::Statustext s; mav::decode(f, s); statustexts.push_back(cstr(s.text.data(), s.text.size()));
+            }
+            on_frame(f);
+        });
     }
     bool armed() const { return hb && (hb->base_mode & kArmedFlag); }
 };
@@ -270,11 +291,197 @@ struct Printer {
     }
 };
 
+// ---- session: commands on stdin, results + messages on stdout, one link ------------------------------------------
+int session(const Opts& o, Link& L) {
+    using json = nlohmann::json;
+    Printer show(o.msgs_given ? o.msgs : std::string("HEARTBEAT,STATUSTEXT,ATTITUDE,SYS_STATUS"), o.max_rate, false);
+    fcntl(0, F_SETFL, fcntl(0, F_GETFL) | O_NONBLOCK);
+    std::string inbuf; bool stdin_open = true, quit = false;
+    std::deque<json> queue;
+    // the running command
+    struct Op { json c; std::string cmd; double deadline = 0, next_tx = 0, wait_until = 0; int phase = 0, ack = -1; size_t texts0 = 0;
+                std::optional<mav::ParamValue> pv; float want = 0; int mode = -1; };
+    std::optional<Op> op;
+    // the RC stream
+    uint16_t ch[19] = {}; bool set[19] = {}; bool rc_on = false; double rc_period = 0.05, rc_next = 0; uint64_t rc_sent = 0;
+    auto rc_frame = [&](bool release) {
+        mav::RcChannelsOverride m; m.target_system = uint8_t(L.target); m.target_component = L.tcomp;
+        uint16_t* f[19] = {nullptr, &m.chan1_raw, &m.chan2_raw, &m.chan3_raw, &m.chan4_raw, &m.chan5_raw, &m.chan6_raw, &m.chan7_raw, &m.chan8_raw,
+                           &m.chan9_raw, &m.chan10_raw, &m.chan11_raw, &m.chan12_raw, &m.chan13_raw, &m.chan14_raw, &m.chan15_raw, &m.chan16_raw,
+                           &m.chan17_raw, &m.chan18_raw};
+        for (int c = 1; c <= 18; ++c) *f[c] = set[c] ? (release ? (c <= 8 ? 0 : 65534) : ch[c]) : (c <= 8 ? 65535 : 0);
+        return m;
+    };
+    auto result = [&](const json& c, bool ok, json fields) {
+        json r = {{"id", c.value("id", json(nullptr))}, {"cmd", c.value("cmd", "")}, {"ok", ok}};
+        for (auto it = fields.begin(); it != fields.end(); ++it) r[it.key()] = it.value();
+        std::printf("%s\n", r.dump().c_str());
+    };
+    auto hbj = [&]() -> json {
+        if (!L.hb) return {{"heartbeat", nullptr}};
+        return {{"mode", mode_name(L.hb->custom_mode)}, {"armed", L.armed()}, {"system_status", L.hb->system_status}};
+    };
+    auto texts_since = [&](size_t i0) { json a = json::array(); for (size_t i = i0; i < L.statustexts.size(); ++i) a.push_back(L.statustexts[i]); return a; };
+    auto immediate = [&](const json& c) -> bool {           // true: handled here (not queued)
+        const std::string cmd = c.value("cmd", "");
+        if (cmd == "quit") { quit = true; result(c, true, json::object()); return true; }
+        if (cmd == "status") { result(c, bool(L.hb), hbj()); return true; }
+        if (cmd != "rc") return false;
+        if (!c.contains("ch") || c["ch"].is_null()) { rc_on = false; result(c, true, {{"streaming", false}, {"sent", rc_sent}}); return true; }
+        uint16_t nch[19] = {}; bool nset[19] = {};
+        for (auto it = c["ch"].begin(); it != c["ch"].end(); ++it) {
+            const int k = std::atoi(it.key().c_str()); const int v = it.value().is_number() ? it.value().get<int>() : -1;
+            if (k < 1 || k > 18 || v < 800 || v > 2200) { result(c, false, {{"error", "bad channel/value " + it.key()}}); return true; }
+            nch[k] = uint16_t(v); nset[k] = true;
+        }
+        std::memcpy(ch, nch, sizeof ch); std::memcpy(set, nset, sizeof set);
+        if (c.value("release", false)) {
+            const auto m = rc_frame(true); for (int i = 0; i < 3; ++i) L.send(m);
+            rc_on = false; result(c, true, {{"released", true}, {"sent", rc_sent}}); return true;
+        }
+        const double rate = c.value("rate", 20.0);
+        if (rate <= 0 || rate > 100) { result(c, false, {{"error", "rate must be in (0, 100]"}}); return true; }
+        rc_period = 1.0 / rate; rc_on = true; rc_next = now_s();
+        result(c, true, {{"streaming", true}, {"rate_hz", rate}});
+        return true;
+    };
+    auto send_cmd = [&](uint16_t cmd, float p1, float p2) {
+        mav::CommandLong m; m.target_system = uint8_t(L.target); m.target_component = L.tcomp; m.command = cmd; m.param1 = p1; m.param2 = p2; L.send(m);
+    };
+    auto param_req = [&](const std::string& name) {
+        mav::ParamRequestRead r; r.target_system = uint8_t(L.target); r.target_component = L.tcomp; r.param_index = -1;
+        std::memcpy(r.param_id.data(), param_id(name).c_str(), param_id(name).size()); L.send(r);
+    };
+    auto start = [&](json c) {
+        Op n; n.c = c; n.cmd = c.value("cmd", ""); n.deadline = now_s() + c.value("timeout", o.timeout); n.texts0 = L.statustexts.size();
+        static const std::set<std::string> known = {"param-get", "param-set", "mode", "arm", "disarm", "estop", "interval"};
+        if (n.cmd == "interval" && (msg_id(c.value("msg", "")) == UINT32_MAX || !(c.value("hz", 0.0) > 0))) {
+            result(c, false, {{"error", "interval needs a known msg and hz > 0"}}); return;
+        }
+        if (!known.count(n.cmd)) { result(c, false, {{"error", "unknown command " + n.cmd}}); return; }
+        if (n.cmd == "mode") {
+            std::string m = c.value("mode", ""); for (auto& ch_ : m) ch_ = char(std::toupper(static_cast<unsigned char>(ch_)));
+            n.mode = kModes.count(m) ? kModes.at(m) : (!m.empty() && std::isdigit(static_cast<unsigned char>(m[0])) ? std::atoi(m.c_str()) : -1);
+            if (n.mode < 0) { result(c, false, {{"error", "unknown mode " + c.value("mode", "")}}); return; }
+        }
+        if ((n.cmd == "param-get" || n.cmd == "param-set") && c.value("name", "").empty()) { result(c, false, {{"error", "no name"}}); return; }
+        if (n.cmd == "param-set") {
+            if (!c.contains("value") || !c["value"].is_number()) { result(c, false, {{"error", "no numeric value"}}); return; }
+            n.want = c["value"].get<float>();
+        }
+        op = n;
+    };
+    // a frame for the running command
+    auto op_frame = [&](const mav::Frame& f) {
+        if (!op) return;
+        mav::ParamValue v; mav::CommandAck a;
+        const std::string name = op->c.value("name", "");
+        if (mav::decode(f, v) && int(f.sysid) == L.target && cstr(v.param_id.data(), 16) == param_id(name)) {
+            if (op->cmd == "param-get") { result(op->c, true, {{"name", name}, {"value", v.param_value}, {"type", v.param_type}}); op.reset(); return; }
+            if (op->cmd == "param-set") {
+                if (op->phase == 0) { op->pv = v; op->phase = 1; op->next_tx = 0; }
+                else if (std::fabs(v.param_value - op->want) <= 1e-6f * std::max(1.0f, std::fabs(op->want))) {
+                    result(op->c, true, {{"name", name}, {"old", op->pv->param_value}, {"new", v.param_value}, {"type", v.param_type}}); op.reset(); return;
+                }
+            }
+        }
+        if (mav::decode(f, a) && int(f.sysid) == L.target && op->phase == 0 &&
+            ((op->cmd == "mode" && a.command == kCmdSetMode) || ((op->cmd == "arm" || op->cmd == "disarm") && a.command == kCmdArm) ||
+             (op->cmd == "interval" && a.command == kCmdMsgInterval))) {
+            op->ack = a.result; op->phase = a.result == 0 ? 1 : 2; op->wait_until = now_s() + 0.5;
+        }
+    };
+    // the running command's progress (sends, completion by heartbeat, timeout)
+    auto op_tick = [&](double t) {
+        if (!op) return;
+        Op& p = *op;
+        if (p.cmd == "param-get" || (p.cmd == "param-set" && p.phase == 0)) {
+            if (t >= p.next_tx) { param_req(p.c.value("name", "")); p.next_tx = t + 1.0; }
+        } else if (p.cmd == "param-set") {
+            if (t >= p.next_tx) {
+                mav::ParamSet m; m.target_system = uint8_t(L.target); m.target_component = L.tcomp; m.param_value = p.want; m.param_type = p.pv->param_type;
+                const std::string n = param_id(p.c.value("name", "")); std::memcpy(m.param_id.data(), n.c_str(), n.size()); L.send(m); p.next_tx = t + 1.0;
+            }
+        } else if (p.cmd == "mode") {
+            if (p.phase == 0 && t >= p.next_tx) { send_cmd(kCmdSetMode, 1.0f, float(p.mode)); p.next_tx = t + 1.0; }
+            if (p.phase == 1 && L.hb && L.hb->custom_mode == uint32_t(p.mode)) { json r = {{"ack", mav_result(p.ack)}}; r.update(hbj()); result(p.c, true, r); op.reset(); return; }
+        } else if (p.cmd == "arm" || p.cmd == "disarm") {
+            const bool want = p.cmd == "arm";
+            if (p.phase == 0 && t >= p.next_tx) { send_cmd(kCmdArm, want ? 1.0f : 0.0f, p.c.value("force", false) ? kForce : 0.0f); p.next_tx = t + 1.0; }
+            if (p.phase == 1 && L.armed() == want) { json r = {{"ack", "ACCEPTED"}, {"reason", nullptr}}; r.update(hbj()); result(p.c, true, r); op.reset(); return; }
+            if (p.phase == 2 && t >= p.wait_until) {
+                std::string reason;
+                for (size_t i = p.texts0; i < L.statustexts.size(); ++i) {
+                    const auto& x = L.statustexts[i];
+                    if (x.find("Arm") != std::string::npos || x.find("arm") != std::string::npos) reason += (reason.empty() ? "" : " | ") + x;
+                }
+                json r = {{"ack", mav_result(p.ack)}, {"reason", reason.empty() ? "no reason given" : reason}, {"statustext", texts_since(p.texts0)}};
+                r.update(hbj()); result(p.c, false, r); op.reset(); return;
+            }
+        } else if (p.cmd == "interval") {
+            if (p.phase == 0 && t >= p.next_tx) { send_cmd(kCmdMsgInterval, float(msg_id(p.c.value("msg", ""))), float(1e6 / p.c.value("hz", 1.0))); p.next_tx = t + 1.0; }
+            if (p.phase > 0) { result(p.c, p.ack == 0, {{"ack", mav_result(p.ack)}}); op.reset(); return; }
+        } else if (p.cmd == "estop") {
+            if (t >= p.next_tx) { send_cmd(kCmdArm, 0.0f, kForce); send_cmd(kCmdSetMode, 1.0f, float(kModes.at("HOLD"))); p.next_tx = t + 0.5; }
+            if (L.hb && !L.armed() && L.hb->custom_mode == uint32_t(kModes.at("HOLD"))) { json r = hbj(); result(p.c, true, r); op.reset(); return; }
+        }
+        if (op && p.cmd == "mode" && p.phase == 2) { json r = {{"ack", mav_result(p.ack)}, {"statustext", texts_since(p.texts0)}}; r.update(hbj()); result(p.c, false, r); op.reset(); return; }
+        if (op && t >= p.deadline) {
+            json r = {{"error", "timeout"}, {"ack", p.ack < 0 ? json(nullptr) : json(mav_result(p.ack))}, {"statustext", texts_since(p.texts0)}};
+            r.update(hbj()); result(p.c, false, r); op.reset();
+        }
+    };
+    uint8_t buf[512]; int empty_fast = 0;
+    std::printf("%s\n", json({{"session", true}, {"target", L.target}, {"endpoint", o.endpoint}}).dump().c_str());
+    while (!quit) {
+        const double t = now_s();
+        L.own_heartbeat(t);
+        if (rc_on && t >= rc_next) { L.send(rc_frame(false)); ++rc_sent; rc_next += rc_period; if (rc_next < t) rc_next = t + rc_period; }
+        op_tick(t);
+        if (!op && !queue.empty()) { json c = queue.front(); queue.pop_front(); start(c); op_tick(now_s()); }
+        if (!stdin_open && !op && queue.empty()) break;
+        // sleep until a byte (link or stdin) or the next deadline
+        double until = std::min(L.next_own_hb, t + 0.25);
+        if (rc_on) until = std::min(until, rc_next);
+        if (op) until = std::min({until, op->next_tx > 0 ? op->next_tx : until, op->deadline});
+        pollfd pf[2] = {{L.tr.fd(), POLLIN, 0}, {0, short(stdin_open ? POLLIN : 0), 0}};
+        const int ms = std::max(0, int(std::ceil((until - now_s()) * 1e3)));
+        const double t0 = now_s();
+        const int r = ::poll(pf, stdin_open ? 2 : 1, ms);
+        if (r < 0 && errno != EINTR) break;
+        if (r > 0 && (pf[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+            const int k = L.tr.read(buf, sizeof buf, 0);
+            if (k < 0) { std::printf("%s\n", json({{"session", false}, {"error", "the link closed"}}).dump().c_str()); return 1; }
+            if (k == 0) { if (now_s() - t0 < 0.0005 && ++empty_fast > 3) { timespec sl{0, 5000000}; nanosleep(&sl, nullptr); } }
+            else { empty_fast = 0; L.feed(buf, size_t(k), [&](const mav::Frame& f) { show(f); op_frame(f); }); }
+        }
+        if (stdin_open && r > 0 && (pf[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            char b[4096]; const ssize_t n = ::read(0, b, sizeof b);
+            if (n == 0) stdin_open = false;
+            else if (n > 0) {
+                inbuf.append(b, size_t(n)); size_t nl;
+                while ((nl = inbuf.find('\n')) != std::string::npos) {
+                    const std::string line = inbuf.substr(0, nl); inbuf.erase(0, nl + 1);
+                    if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
+                    json c = json::parse(line, nullptr, false);
+                    if (c.is_discarded() || !c.is_object() || !c.contains("cmd")) { std::printf("%s\n", json({{"ok", false}, {"error", "not a JSON command"}, {"line", line}}).dump().c_str()); continue; }
+                    if (!immediate(c)) queue.push_back(c);
+                }
+            } else if (errno != EAGAIN && errno != EINTR) stdin_open = false;
+        }
+    }
+    rc_on = false;                                       // ending: radio silent (no release unless asked)
+    std::printf("%s\n", json({{"session", false}, {"tx", L.tx}, {"rx", L.rx}, {"rc_sent", rc_sent}, {"counts", json::parse("{" + show.counts().substr(show.counts().find('{') + 1))},
+                             {"cpu_ms", cpu_ms() - cpu_start}, {"elapsed_s", now_s() - t_start}}).dump().c_str());
+    return 0;
+}
+
 void usage() {
     std::fprintf(stderr,
         "mavcli SUBCOMMAND [args] [--endpoint serial:/dev/ttyRPMSG0] [--sysid 255] [--compid 190] [--target SYS] [--timeout S]\n"
         "  wait-heartbeat | param-get NAME | param-set NAME VALUE | mode NAME | arm [--force] | disarm [--force] | estop\n"
-        "  rc-override CH=VAL,... --for S [--rate HZ] | monitor --for S [--msgs A,B] [--max-rate HZ] [--request HZ]\n");
+        "  rc-override CH=VAL,... --for S [--rate HZ] | monitor --for S [--msgs A,B] [--max-rate HZ] [--request HZ]\n"
+        "  session [--msgs A,B] [--max-rate HZ]   (JSON commands on stdin; see the source header / cli/README.md)\n");
 }
 
 }  // namespace
@@ -311,6 +518,7 @@ int main(int argc, char** argv) {
     if (!wait_hb(L, deadline)) return finish(o, L, false, "\"error\": \"no autopilot heartbeat within the timeout\"");
 
     if (o.cmd == "wait-heartbeat") return finish(o, L, true, hb_fields(L));
+    if (o.cmd == "session") return session(o, L);
 
     if (o.cmd == "param-get") {
         if (o.pos.size() != 1) { usage(); return 2; }
