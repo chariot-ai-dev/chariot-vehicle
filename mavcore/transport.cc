@@ -51,7 +51,9 @@ bool Transport::open(const std::string& ep, std::string* err) {
         fd = ::open(path.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) return fail(err, "open " + path);
         termios t{};
-        if (tcgetattr(fd, &t) == 0) {             // not every RPMsg tty implements termios: best effort
+        termios t0{};
+        if (tcgetattr(fd, &t) == 0) {
+            t0 = t;             // not every RPMsg tty implements termios: best effort
             cfmakeraw(&t);
             t.c_cflag |= CLOCAL | CREAD; t.c_cflag &= ~CRTSCTS;
             t.c_cc[VMIN] = 0; t.c_cc[VTIME] = 0;
@@ -60,7 +62,8 @@ bool Transport::open(const std::string& ep, std::string* err) {
                 if (!s) { ::close(fd); if (err) *err = "unsupported baud rate"; return false; }
                 cfsetispeed(&t, s); cfsetospeed(&t, s);
             }
-            if (tcsetattr(fd, TCSANOW, &t) != 0) { fail(err, "tcsetattr " + path); ::close(fd); return false; }
+            tio_saved_ = t0; have_tio_ = true;
+            tcsetattr(fd, TCSANOW, &t);          // best effort: an rpmsg tty may refuse parts of it
             tcflush(fd, TCIOFLUSH);
         }
         fd_ = fd;
@@ -117,8 +120,10 @@ void Transport::close() {
 }
 
 void Transport::close_locked() {
-    txq_.clear();
+    txq_.clear(); txq_bytes_ = 0; head_off_ = 0;
     const int fd = fd_.exchange(-1);
+    if (fd >= 0 && have_tio_) tcsetattr(fd, TCSANOW, &tio_saved_);      // leave the port as we found it
+    have_tio_ = false;
     if (fd >= 0) ::close(fd);
 }
 
@@ -139,13 +144,33 @@ int Transport::read(uint8_t* buf, size_t n, int timeout_ms) {
             if (!have_peer_) { peer_ = from; have_peer_ = true; lock_peer_ = true; }
         }
     } else {
-        k = ::read(fd, buf, n);
+        k = sys_read(fd, buf, n);
     }
     if (k > 0) return static_cast<int>(k);
     if (k < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
     if (k == 0 && (udp_ || serial_)) return 0;      // a raw tty returns 0 with no data: not an end
     close();                                         // end of stream or a hard error
     return -1;
+}
+
+long Transport::sys_read(int fd, uint8_t* b, size_t n) {
+    const long k = rd_ ? rd_(fd, b, n) : long(::read(fd, b, n));
+    const int e = errno;
+    if (trace_) trace_("rd", b, k, e);
+    errno = e;
+    return k;
+}
+
+long Transport::sys_write(int fd, const uint8_t* b, size_t n) {
+    size_t m = max_write_.load();
+    while (n > m && !max_write_.compare_exchange_weak(m, n)) {}
+    long k;
+    if (wr_) k = wr_(fd, const_cast<uint8_t*>(b), n);
+    else k = serial_ ? long(::write(fd, b, n)) : long(::send(fd, b, n, MSG_NOSIGNAL));
+    const int e = errno;
+    if (trace_) trace_("wr", b, k, e);
+    errno = e;
+    return k;
 }
 
 bool Transport::write(const uint8_t* buf, size_t n) {
@@ -157,12 +182,9 @@ bool Transport::write(const uint8_t* buf, size_t n) {
         return ::sendto(fd, buf, n, MSG_NOSIGNAL, reinterpret_cast<sockaddr*>(&peer_), sizeof(peer_)) ==
                static_cast<ssize_t>(n);
     }
-    // A frame is queued whole or not at all; what the kernel does not take now stays at the head of the
-    // queue and goes out first next time, so the wire never carries a cut frame. A full queue drops the
-    // NEW frame (the next setpoint follows in 50 ms). Never waits.
     bool queued = true;
-    if (txq_.size() + n > kTxQueueLimit) { ++drops_; queued = false; }
-    else txq_.insert(txq_.end(), buf, buf + n);
+    if (txq_bytes_ + n > kTxQueueLimit) { ++drops_; queued = false; }
+    else { txq_.emplace_back(buf, buf + n); txq_bytes_ += n; }
     flush_locked();
     return queued && fd_.load() >= 0;
 }
@@ -174,23 +196,33 @@ void Transport::flush() {
 
 void Transport::flush_locked() {
     const int fd = fd_.load();
-    if (fd < 0 || udp_) { txq_.clear(); return; }
-    size_t off = 0;
-    while (off < txq_.size()) {
-        const ssize_t k = serial_ ? ::write(fd, txq_.data() + off, txq_.size() - off)
-                                  : ::send(fd, txq_.data() + off, txq_.size() - off, MSG_NOSIGNAL);
-        if (k > 0) { off += static_cast<size_t>(k); continue; }
-        if (k < 0 && errno == EINTR) continue;
-        if (k < 0 && errno == EAGAIN) break;
-        close_locked();
-        return;
+    if (fd < 0 || udp_) { txq_.clear(); txq_bytes_ = 0; head_off_ = 0; return; }
+    while (!txq_.empty()) {
+        std::vector<uint8_t>& f = txq_.front();
+        const long k = sys_write(fd, f.data() + head_off_, f.size() - head_off_);   // one frame per write()
+        if (k > 0) {
+            head_off_ += size_t(k);
+            if (head_off_ < f.size()) continue;            // a short write: the rest of THIS frame next
+        } else if (k < 0 && errno == EINTR) {
+            continue;
+        } else if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS || errno == ENOMEM)) {
+            return;                                        // no room now: the next flush (10 ms) tries again
+        } else if (k < 0 && (errno == EMSGSIZE || errno == EINVAL || errno == E2BIG) && head_off_ == 0) {
+            ++refused_;                                    // the channel refuses this frame: drop it, keep the link
+        } else if (k == 0) {
+            return;                                        // nothing taken: try later
+        } else {
+            close_locked();                                // EIO, ENXIO, EPIPE, EBADF ...: the device is gone
+            return;
+        }
+        txq_bytes_ -= f.size(); head_off_ = 0;
+        txq_.pop_front();
     }
-    txq_.erase(txq_.begin(), txq_.begin() + static_cast<std::ptrdiff_t>(off));
 }
 
 size_t Transport::queued() {
     std::lock_guard<std::mutex> l(wmu_);
-    return txq_.size();
+    return txq_bytes_;
 }
 
 }  // namespace mavcore

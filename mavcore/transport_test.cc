@@ -2,6 +2,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <pty.h>
+#include <termios.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -147,6 +148,114 @@ TEST(reopen_replaces_the_descriptor) {
     CHECK(t.open("tcp:127.0.0.1:" + std::to_string(port))); CHECK(t.is_open()); CHECK(fd1 >= 0);
     t.close(); CHECK(!t.is_open()); t.close();
     ::close(s);
+}
+
+// ---- the RPMsg tty (the AI-64): one datagram per read / write, writes > 496 B refused ---------------
+namespace {
+struct RpmsgEmu {
+    std::vector<std::vector<uint8_t>> wire;          // what the R5F received, one entry per write()
+    int fail_errno = 0;                              // force an error on every write
+    size_t refuse_len = 0;                           // refuse exactly this length (EMSGSIZE)
+    int busy_from = -1, busy_to = -1, calls = 0;     // writes [from, to) find no room (EAGAIN): the R5F is slow
+    long write(const void* b, size_t n) {
+        const int c = calls++;
+        if (c >= busy_from && c < busy_to) { errno = EAGAIN; return -1; }
+        if (fail_errno) { errno = fail_errno; return -1; }
+        if (n > 496 || n == refuse_len) { errno = EMSGSIZE; return -1; }
+        const uint8_t* p = static_cast<const uint8_t*>(b);
+        wire.emplace_back(p, p + n);
+        return long(n);
+    }
+};
+}  // namespace
+
+TEST(rpmsg_one_frame_per_write_even_in_a_burst) {
+    int m, sl; char name[128]; CHECK(openpty(&m, &sl, name, nullptr, nullptr) == 0);
+    Transport t; CHECK(t.open(std::string("serial:") + name));
+    RpmsgEmu emu; emu.busy_from = 2; emu.busy_to = 12;   // no room for a while: frames pile up in the queue
+    t.set_io_for_test(nullptr, [&](int, void* b, size_t n) { return emu.write(b, n); });
+    // the burst after link-up: 9 stream requests (COMMAND_LONG, 45 B) + a heartbeat + setpoints
+    std::vector<std::vector<uint8_t>> frames;
+    for (int i = 0; i < 9; ++i) frames.push_back(std::vector<uint8_t>(45, uint8_t(i)));
+    frames.push_back(std::vector<uint8_t>(21, 0xAA));
+    for (int i = 0; i < 6; ++i) frames.push_back(std::vector<uint8_t>(63, uint8_t(0x50 + i)));
+    for (auto& f : frames) CHECK(t.write(f.data(), f.size()));
+    for (int i = 0; i < 5; ++i) t.flush();               // the 10 ms ticks
+    CHECK(t.is_open());
+    CHECK_EQ(emu.wire.size(), frames.size());
+    for (size_t i = 0; i < frames.size() && i < emu.wire.size(); ++i) CHECK(emu.wire[i] == frames[i]);
+    CHECK(t.max_write() <= 280);
+    ::close(m); ::close(sl);
+}
+
+TEST(rpmsg_a_refused_frame_is_dropped_the_link_stays) {
+    int m, sl; char name[128]; CHECK(openpty(&m, &sl, name, nullptr, nullptr) == 0);
+    Transport t; CHECK(t.open(std::string("serial:") + name));
+    RpmsgEmu emu; emu.refuse_len = 33;
+    t.set_io_for_test(nullptr, [&](int, void* b, size_t n) { return emu.write(b, n); });
+    std::vector<uint8_t> a(20, 1), bad(33, 2), c(40, 3);
+    t.write(a.data(), a.size()); t.write(bad.data(), bad.size()); t.write(c.data(), c.size());
+    CHECK(t.is_open()); CHECK_EQ(t.refused(), uint64_t(1));
+    CHECK_EQ(emu.wire.size(), size_t(2)); CHECK(emu.wire.back() == c); CHECK_EQ(t.queued(), size_t(0));
+    ::close(m); ::close(sl);
+}
+
+TEST(rpmsg_short_write_finishes_the_same_frame_first) {
+    int m, sl; char name[128]; CHECK(openpty(&m, &sl, name, nullptr, nullptr) == 0);
+    Transport t; CHECK(t.open(std::string("serial:") + name));
+    std::vector<uint8_t> got; int calls = 0;
+    t.set_io_for_test(nullptr, [&](int, void* b, size_t n) {
+        ++calls; const size_t k = std::min<size_t>(n, 10);            // the kernel takes 10 B at a time
+        got.insert(got.end(), static_cast<uint8_t*>(b), static_cast<uint8_t*>(b) + k); return long(k); });
+    std::vector<uint8_t> f1(25, 7), f2(12, 8);
+    t.write(f1.data(), f1.size()); t.write(f2.data(), f2.size());
+    std::vector<uint8_t> want = f1; want.insert(want.end(), f2.begin(), f2.end());
+    CHECK(got == want); CHECK_EQ(calls, 5);                           // 10+10+5, then 10+2: never two frames in one call
+    ::close(m); ::close(sl);
+}
+
+TEST(rpmsg_a_device_error_closes) {
+    int m, sl; char name[128]; CHECK(openpty(&m, &sl, name, nullptr, nullptr) == 0);
+    Transport t; CHECK(t.open(std::string("serial:") + name));
+    RpmsgEmu emu; emu.fail_errno = EIO;
+    t.set_io_for_test(nullptr, [&](int, void* b, size_t n) { return emu.write(b, n); });
+    uint8_t f[10] = {}; CHECK(!t.write(f, 10)); CHECK(!t.is_open());
+    ::close(m); ::close(sl);
+}
+
+TEST(rpmsg_a_zero_byte_read_is_not_an_end) {
+    int m, sl; char name[128]; CHECK(openpty(&m, &sl, name, nullptr, nullptr) == 0);
+    Transport t; CHECK(t.open(std::string("serial:") + name));
+    t.set_io_for_test([&](int fd, void* b, size_t n) { (void)::read(fd, b, n); return 0L; }, nullptr);
+    CHECK_EQ(int(::write(m, "x", 1)), 1);                              // readable, but read() says 0
+    uint8_t buf[16];
+    for (int i = 0; i < 5; ++i) CHECK_EQ(t.read(buf, sizeof buf, 50), 0);
+    CHECK(t.is_open());
+    ::close(m); ::close(sl);
+}
+
+TEST(serial_termios_restored_on_close) {
+    int m, sl; char name[128]; CHECK(openpty(&m, &sl, name, nullptr, nullptr) == 0);
+    termios t0{}; tcgetattr(sl, &t0); t0.c_cc[VMIN] = 1; t0.c_cc[VTIME] = 0; tcsetattr(sl, TCSANOW, &t0);
+    {
+        Transport t; CHECK(t.open(std::string("serial:") + name));
+        termios in{}; tcgetattr(sl, &in); CHECK_EQ(int(in.c_cc[VMIN]), 0);       // ours while open
+    }
+    termios after{}; tcgetattr(sl, &after);
+    CHECK_EQ(int(after.c_cc[VMIN]), 1); CHECK_EQ(int(after.c_lflag & ICANON), int(t0.c_lflag & ICANON));
+    ::close(m); ::close(sl);
+}
+
+TEST(trace_sees_every_read_and_write) {
+    int m, sl; char name[128]; CHECK(openpty(&m, &sl, name, nullptr, nullptr) == 0);
+    Transport t; CHECK(t.open(std::string("serial:") + name));
+    int rd = 0, wr = 0;
+    t.set_trace([&](const char* d, const uint8_t*, long k, int) { if (d[0] == 'r') rd += k > 0; else wr += k > 0; });
+    uint8_t f[8] = {1, 2, 3, 4, 5, 6, 7, 8}; t.write(f, 8);
+    CHECK_EQ(int(::write(m, f, 8)), 8); uint8_t b[16];
+    for (int i = 0; i < 20 && rd == 0; ++i) t.read(b, sizeof b, 20);
+    CHECK_EQ(wr, 1); CHECK(rd >= 1);
+    ::close(m); ::close(sl);
 }
 
 CHECK_MAIN()
