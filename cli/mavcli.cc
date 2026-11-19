@@ -260,6 +260,12 @@ std::string msg_json(const mav::Frame& f) {
                       m.servo9_raw, m.servo10_raw, m.servo11_raw, m.servo12_raw, m.servo13_raw, m.servo14_raw, m.servo15_raw, m.servo16_raw); }
     else if (f.msgid == mav::Statustext::ID) { mav::Statustext m; mav::decode(f, m);
         std::snprintf(b, sizeof b, "\"STATUSTEXT\", \"severity\": %u, \"text\": %s", m.severity, jstr(cstr(m.text.data(), m.text.size())).c_str()); }
+    else if (f.msgid == mav::LocalPositionNed::ID) { mav::LocalPositionNed m; mav::decode(f, m);
+        std::snprintf(b, sizeof b, "\"LOCAL_POSITION_NED\", \"x\": %.3f, \"y\": %.3f, \"z\": %.3f, \"vx\": %.3f, \"vy\": %.3f, \"vz\": %.3f, \"time_boot_ms\": %u",
+                      m.x, m.y, m.z, m.vx, m.vy, m.vz, m.time_boot_ms); }
+    else if (f.msgid == mav::GlobalPositionInt::ID) { mav::GlobalPositionInt m; mav::decode(f, m);
+        std::snprintf(b, sizeof b, "\"GLOBAL_POSITION_INT\", \"lat\": %.7f, \"lon\": %.7f, \"alt_m\": %.3f, \"relative_alt_m\": %.3f, \"vx\": %.2f, \"vy\": %.2f, \"hdg_deg\": %.2f",
+                      m.lat * 1e-7, m.lon * 1e-7, m.alt * 1e-3, m.relative_alt * 1e-3, m.vx * 0.01, m.vy * 0.01, m.hdg * 0.01); }
     else if (f.msgid == mav::CommandAck::ID) { mav::CommandAck m; mav::decode(f, m);
         std::snprintf(b, sizeof b, "\"COMMAND_ACK\", \"command\": %u, \"result\": %s", m.command, jstr(mav_result(m.result)).c_str()); }
     else {
