@@ -99,6 +99,7 @@ message MavHealth {
     uint64 rx_unknown
     uint64 rx_dropped_bytes
     uint64 tx_frames
+    uint64 tx_dropped_frames        // the transport's queue was full: dropped whole (never cut)
     uint64 setpoints
     uint64 clamped                  // commands outside v_max / omega_max (rule 7)
     uint64 ack_timeouts
@@ -130,6 +131,10 @@ enum MavEventKind {
     MAV_EV_ACK_TIMEOUT    = 16      // code = MAV_CMD
     MAV_EV_STATUSTEXT     = 17      // value = severity, text
     MAV_EV_CLAMPED        = 18
+    MAV_EV_DATA_STALE     = 19      // a stream the rules need (RC, EKF) stopped while driving: HOLD
+    MAV_EV_ENGAGE_FAILED  = 20      // GUIDED refused, unanswered, or not shown in time
+    MAV_EV_REPLY          = 21      // the answer to a MavRequest on req_in: code = MavRequestKind,
+                                    // value = MavRefuse, name = the refusal, text = the request's source
 }
 message MavEvent {
     uint64 ts_ms
@@ -186,6 +191,10 @@ message MavReply {
 interface clientServer MavCtlIf {
     operation Request(in p: MavRequest) returns MavReply
 }
+// The same requests as a feed (the arbiter's path: no RPC between nodes); answered on event_out (REPLY).
+interface senderReceiver MavRequestFeed {
+    data MavRequest req
+}
 
 // ---- nodes -------------------------------------------------------------------------------------------
 // The terminator. A 10 ms timer runs mavcore::Terminator::tick (heartbeat, link timeouts, the setpoint
@@ -200,6 +209,7 @@ node atomic MavCtrl {
         server   ctl        provides MavCtlIf
         receiver cmd_in     requires MavDriveCmdFeed
         receiver ack_in     requires AckermannCmdFeed
+        receiver req_in     requires MavRequestFeed
         sender   ego_out    provides EgoStateFeed
         sender   state_out  provides MavStateFeed
         sender   health_out provides MavHealthFeed

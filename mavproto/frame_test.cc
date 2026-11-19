@@ -113,6 +113,7 @@ TEST(corruption_is_rejected_and_parser_resyncs) {
         s.insert(s.end(), golden::local_position_ned.begin(), golden::local_position_ned.end());
         // a corrupted length makes the parser wait for that many bytes: the stream goes on
         for (int k = 0; k < 12; ++k) s.insert(s.end(), golden::heartbeat.begin(), golden::heartbeat.end());
+        (void)0;
         Parser p; std::vector<uint32_t> ids;
         p.feed(s.data(), s.size(), [&](const Frame& f) { ids.push_back(f.msgid); });
         // the corrupted frame never comes out as an ATTITUDE; the stream is found again after it
@@ -142,17 +143,65 @@ TEST(random_bytes_never_crash_or_yield_frames_silently) {
     std::vector<uint8_t> s(200000);
     for (auto& b : s) b = rng() & 0xFF;
     p.feed(s.data(), s.size(), [&](const Frame&) { ++n; });
-    // a false frame needs a known id and a matching 16-bit checksum: rare
-    CHECK(n <= 2);
+    // a false frame needs a dialect id and a matching 16-bit checksum: 200 kB of noise gives ~0
+    CHECK(n <= 1);
 }
 
-TEST(unknown_message_skipped_and_counted) {
-    // msgid 99999 is not in the subset: build a frame by hand with any crc
-    std::vector<uint8_t> u = {kStx2, 3, 0, 0, 0, 1, 1, 0x9F, 0x86, 0x01, 1, 2, 3, 0xAA, 0xBB};
-    u.insert(u.end(), golden::heartbeat.begin(), golden::heartbeat.end());
+TEST(id_outside_the_dialect_is_noise_and_swallows_nothing) {
+    // a false start: id 99999 (not in the dialect) with the longest length, then good frames at once
+    std::vector<uint8_t> u = {kStx2, 255, 0, 0, 0, 1, 1, 0x9F, 0x86, 0x01};
+    for (int k = 0; k < 3; ++k) u.insert(u.end(), golden::heartbeat.begin(), golden::heartbeat.end());
     Parser p; auto f = parse(u, &p);
-    CHECK_EQ(f.size(), size_t(1)); CHECK_EQ(p.stats().unknown, uint64_t(1));
+    CHECK_EQ(f.size(), size_t(3)); CHECK_EQ(p.stats().unknown, uint64_t(0)); CHECK_EQ(p.stats().dropped_bytes, uint64_t(10));
 }
+
+TEST(valid_dialect_message_outside_the_subset_is_verified_and_skipped) {
+    // MISSION_CURRENT (42) is in ardupilotmega but not decoded here
+    const FrameInfo* mi = lookup_frame(42); CHECK(mi != nullptr); CHECK(lookup(42) == nullptr);
+    uint8_t pl[2] = {5, 0}, out[kMaxFrame];
+    size_t n = encode(1, 1, 0, 42, mi->crc_extra, pl, 2, out);
+    std::vector<uint8_t> b(out, out + n);
+    b.insert(b.end(), golden::heartbeat.begin(), golden::heartbeat.end());
+    Parser p; auto f = parse(b, &p);
+    CHECK_EQ(f.size(), size_t(1)); CHECK_EQ(p.stats().unknown, uint64_t(1)); CHECK_EQ(p.stats().crc_errors, uint64_t(0));
+    b[11] ^= 1;                                         // corrupt it: now a checksum error, not "unknown"
+    Parser q; auto g = parse(b, &q);
+    CHECK_EQ(g.size(), size_t(1)); CHECK_EQ(q.stats().unknown, uint64_t(0)); CHECK(q.stats().crc_errors >= 1);
+}
+
+TEST(dialect_table_is_sorted_and_contains_the_subset) {
+    for (size_t i = 1; i < sizeof(kAll) / sizeof(kAll[0]); ++i) CHECK(kAll[i - 1].id < kAll[i].id);
+    for (const auto& m : kMsgs) {
+        const FrameInfo* a = lookup_frame(m.id);
+        CHECK(a && a->crc_extra == m.crc_extra && a->len == m.len && a->min_len == m.min_len);
+    }
+    CHECK(lookup_frame(0xFFFFFF) == nullptr);
+}
+
+TEST(signed_frame_split_across_feeds) {
+    Heartbeat h; h.type = 10; uint8_t pl[9]; h.pack(pl);
+    std::vector<uint8_t> b = {kStx2, 9, 0x01, 0, 5, 1, 1, 0, 0, 0}; b.insert(b.end(), pl, pl + 9);
+    uint16_t crc = crc_acc(Heartbeat::CRC_EXTRA, crc_x25(b.data() + 1, b.size() - 1));
+    b.push_back(crc & 0xFF); b.push_back(crc >> 8);
+    for (int i = 0; i < 13; ++i) b.push_back(uint8_t(i));
+    Parser p; int n = 0;
+    for (size_t i = 0; i < b.size(); i += 5) p.feed(b.data() + i, std::min<size_t>(5, b.size() - i), [&](const Frame&) { ++n; });
+    CHECK_EQ(n, 1);
+}
+
+TEST(known_id_longer_than_its_message_is_rejected) {
+    Heartbeat h; uint8_t pl[20] = {}; h.pack(pl);
+    std::vector<uint8_t> b = {kStx2, 20, 0, 0, 0, 1, 1, 0, 0, 0}; b.insert(b.end(), pl, pl + 20);
+    uint16_t crc = crc_acc(Heartbeat::CRC_EXTRA, crc_x25(b.data() + 1, b.size() - 1));
+    b.push_back(crc & 0xFF); b.push_back(crc >> 8);
+    Parser p; CHECK(parse(b, &p).empty()); CHECK(p.stats().dropped_bytes >= 1);
+}
+
+TEST(v1_frame_with_a_wrong_length_is_rejected) {
+    auto b = golden::v1_heartbeat; b[1] = 8;            // HEARTBEAT is 9 in MAVLink 1
+    Parser p; CHECK(parse(b, &p).empty());
+}
+
 
 TEST(signed_frame_signature_skipped) {
     Heartbeat h; h.type = 10; h.custom_mode = 4;

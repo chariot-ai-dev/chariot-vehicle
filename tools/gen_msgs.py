@@ -6,7 +6,7 @@
 Per message: a plain struct (fields in XML order, extensions last), ID, CRC_EXTRA, LEN (with extensions),
 MIN_LEN (without: the MAVLink 1 length), pack() / unpack() at the wire offsets (fields sorted by type
 size, stable; extensions appended). The wire layout and crc_extra follow the MAVLink generator's rules;
-test/golden_test checks them against frames made by pymavlink.
+mavproto/frame_test checks them against frames made by pymavlink (tools/gen_golden.py).
 """
 import os, sys, xml.etree.ElementTree as ET
 
@@ -59,6 +59,21 @@ def main():
              "// The subset is tools/msgs.list.\n#pragma once\n#include <array>\n#include <cstdint>\n"
              "#include <cstring>\n\nnamespace mav {\n\nstruct MsgInfo { uint32_t id; uint8_t crc_extra; "
              "uint8_t len; uint8_t min_len; const char* name; };\n" % dialect)
+    def layout(m):
+        base = [f for f in m["fields"] if not f["ext"]]
+        exts = [f for f in m["fields"] if f["ext"]]
+        wire = sorted(base, key=lambda f: -SIZES[f["type"]]) + exts
+        crc = crc_x25((name_of[id(m)] + " ").encode())
+        for f in wire[:len(base)]:
+            crc = crc_x25((f["type"] + " ").encode(), crc)
+            crc = crc_x25((f["name"] + " ").encode(), crc)
+            if f["array"]:
+                crc = crc_x25(bytes([f["n"]]), crc)
+        ln = sum(SIZES[f["type"]] * f["n"] for f in wire)
+        mn = sum(SIZES[f["type"]] * f["n"] for f in base)
+        return (crc & 0xFF) ^ (crc >> 8), ln, mn
+    name_of = {id(m): n for n, m in msgs.items()}
+    every = sorted((m["id"],) + layout(m) for m in msgs.values())
     infos = []
     for name in want:
         m = msgs[name]
@@ -101,6 +116,15 @@ def main():
             o.append("        std::memcpy(%s, p + %d, %d);" % (dst, offs[f["name"]], SIZES[f["type"]] * f["n"]))
         o.append("        return m;\n    }\n};\n")
         infos.append((m["id"], extra, ln, min_len, name))
+    o.append("// every message of the dialect: the parser verifies the checksum of all of them\n"
+             "struct FrameInfo { uint32_t id; uint8_t crc_extra; uint8_t len; uint8_t min_len; };\n"
+             "inline constexpr FrameInfo kAll[] = {")
+    for e in every:
+        o.append("    {%d, %d, %d, %d}," % e)
+    o.append("};\n\ninline const FrameInfo* lookup_frame(uint32_t id) {\n"
+             "    size_t lo = 0, hi = sizeof(kAll) / sizeof(kAll[0]);\n"
+             "    while (lo < hi) { const size_t m = (lo + hi) / 2; if (kAll[m].id < id) lo = m + 1; else hi = m; }\n"
+             "    return lo < sizeof(kAll) / sizeof(kAll[0]) && kAll[lo].id == id ? &kAll[lo] : nullptr;\n}\n")
     o.append("inline constexpr MsgInfo kMsgs[] = {")
     for i in sorted(infos):
         o.append("    {%d, %d, %d, %d, \"%s\"}," % i)

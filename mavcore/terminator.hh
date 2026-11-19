@@ -2,11 +2,16 @@
 // machine, the stream requests, the vehicle state, the command path to ArduRover GUIDED, arm / mode
 // requests with their acknowledgements, and the failsafe rules of docs/WC-DESIGN.md section 3.
 // The Theia node MavCtrl and the SITL test drive the same class.
+//
+// Time: every entry takes `now_ms` (any monotonic clock). The class keeps its own non-decreasing copy,
+// so stamps taken on two threads or two clock reads a few ms apart never produce a negative age.
+// Callbacks: events are delivered at the END of the entry that caused them, when the state is
+// consistent; a callback may call back into the class.
 #pragma once
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <string>
+#include <vector>
 
 #include "mavproto/mav_frame.hh"
 
@@ -25,13 +30,14 @@ enum class Drive : uint8_t { IDLE, ENGAGING, ACTIVE, ZEROING, YIELDED, ESTOP };
 const char* to_string(Link);
 const char* to_string(Drive);
 
-enum class Refuse : uint8_t { OK, LINK, MODE, NOT_ARMED, EKF, FAILSAFE, CMD_NOT_ZERO, STICKS, ESTOP, BUSY };
+enum class Refuse : uint8_t { OK, LINK, MODE, NOT_ARMED, EKF, FAILSAFE, CMD_NOT_ZERO, STICKS, ESTOP, BUSY,
+                              UNKNOWN_REQUEST, STALE_DATA };
 const char* to_string(Refuse);
 
 enum class Ev : uint8_t {
     LINK_SYNC, LINK_UP, LINK_STALE, LINK_DOWN,
     MODE, ARMED, DISARMED,
-    ENGAGED,            // GUIDED confirmed: commands flow
+    ENGAGED,            // GUIDED acknowledged and shown by the heartbeat: commands flow
     CMD_STALE,          // rule 1: zero velocity streamed
     CMD_HOLD,           // rule 1: HOLD requested, a new engage is needed
     YIELD_MODE,         // rule 4: mode changed by someone else
@@ -42,20 +48,30 @@ enum class Ev : uint8_t {
     ACK_TIMEOUT,        // code = command
     STATUSTEXT,         // value = severity
     CLAMPED,
+    DATA_STALE,         // a stream the rules need (RC, EKF) stopped while driving: HOLD
+    ENGAGE_FAILED,      // GUIDED refused, unanswered, or not shown in time
 };
+const char* to_string(Ev);
 struct Event { Ev kind; uint32_t code = 0; int32_t value = 0; std::string text; };
+
+// which feed a command came from: each has its own sequence numbers
+enum class CmdSource : uint8_t { DRIVE = 0, ACKERMANN = 1 };
 
 struct Config {
     uint8_t  sysid = 1;              // our identity: the vehicle's system, an onboard computer
     uint8_t  compid = 191;
+    uint8_t  vehicle_sysid = 1;      // the autopilot we terminate: the only heartbeat taken (compid 1, a rover)
     uint32_t hb_period_ms = 1000;
-    uint32_t stale_ms = 1500;        // no autopilot heartbeat: STALE
+    uint32_t stale_ms = 1500;        // no frame at all from the autopilot: STALE
+    uint32_t hb_stale_ms = 3500;     // frames but no heartbeat (mode / armed unknown): STALE
     uint32_t down_ms = 5000;         // : DOWN
     uint32_t setpoint_period_ms = 50;
     uint32_t cmd_fresh_ms = 300;     // rule 1
     uint32_t cmd_hold_ms = 1000;
+    uint32_t engage_timeout_ms = 3000;
     uint32_t ack_timeout_ms = 500;
-    uint8_t  ack_tries = 3;
+    uint8_t  ack_tries = 3;          // HOLD, disarm and stream requests; arm / GUIDED / MANUAL are sent ONCE
+    uint32_t data_stale_ms = 1500;   // RC and EKF reports older than this are unknown, not "fine"
     float    v_max = 1.0f;           // m/s      (rule 7)
     float    omega_max = 1.0f;       // rad/s
     float    accel_max = 1.0f;       // m/s^2, slew towards a higher |v|
@@ -64,9 +80,8 @@ struct Config {
     bool     arm_needs_position = false;   // arming: the attitude is enough; engaging always needs a position
     uint8_t  rc_steer_ch = 1, rc_thr_ch = 3;   // RCMAP defaults
     uint16_t rc_deadband = 60;       // us around 1500
-    // requested stream rates, Hz (0 = not requested)
-    float hz_attitude = 25, hz_local_pos = 25,   // ArduRover's loop is 50 Hz: it refuses 50 Hz streams
-          hz_global_pos = 10, hz_gps = 5, hz_ekf = 5,
+    // requested stream rates, Hz (0 = not requested). ArduRover's loop is 50 Hz: it refuses 50 Hz streams.
+    float hz_attitude = 25, hz_local_pos = 25, hz_global_pos = 10, hz_gps = 5, hz_ekf = 5,
           hz_sys = 2, hz_battery = 1, hz_rc = 10, hz_servo = 10;
 };
 
@@ -76,7 +91,8 @@ struct VehicleState {
     uint32_t mode = INITIALISING;
     bool     armed = false;
     uint8_t  system_status = 0;
-    uint64_t hb_ms = 0;              // local time of the last autopilot heartbeat
+    uint64_t hb_ms = 0;              // our time of the last autopilot heartbeat
+    uint64_t rx_ms = 0;              // our time of the last frame from the autopilot
     uint64_t hb_count = 0;
     // ATTITUDE (rad, rad/s; NED, FRD)
     bool  have_att = false; uint32_t att_boot_ms = 0; uint64_t att_ms = 0;
@@ -88,12 +104,13 @@ struct VehicleState {
     int32_t lat = 0, lon = 0, alt_mm = 0;
     uint8_t gps_fix = 0, gps_sats = 0; uint16_t gps_eph = 0xFFFF;
     // EKF_STATUS_REPORT
-    bool have_ekf = false; uint16_t ekf_flags = 0;
+    bool have_ekf = false; uint64_t ekf_ms = 0; uint16_t ekf_flags = 0;
     float ekf_vel_var = 0, ekf_pos_var = 0, ekf_compass_var = 0;
     // SYS_STATUS / BATTERY_STATUS
     uint32_t sensors_present = 0, sensors_enabled = 0, sensors_health = 0;
     float battery_v = 0, battery_a = 0; int8_t battery_pct = -1;
     // RC_CHANNELS / SERVO_OUTPUT_RAW
+    bool have_rc = false; uint64_t rc_ms = 0;
     uint8_t rc_count = 0; uint16_t rc[8] = {}; uint8_t rc_rssi = 0;
     uint16_t servo[4] = {};
 };
@@ -125,17 +142,18 @@ public:
     void on_bytes(const uint8_t* data, size_t n, uint64_t now_ms);
     void tick(uint64_t now_ms);                     // every 10..20 ms
 
-    // the command: v m/s forward, omega rad/s + left (ENU); seq monotone, older ones are dropped
-    void set_cmd(float v, float omega, uint32_t seq, uint64_t now_ms);
-    // Ackermann form: omega = v tan(steer) / wheelbase
+    // the command: v m/s forward, omega rad/s + left (ENU). seq is monotone per source: a repeated or
+    // slightly older one is dropped (a restarted publisher, far behind, is accepted).
+    void set_cmd(float v, float omega, uint32_t seq, uint64_t now_ms, CmdSource src = CmdSource::DRIVE);
+    // Ackermann form: omega = v tan(steer) / wheelbase; a wheelbase <= 0 is not a command
     void set_cmd_ackermann(float v, float steer, float wheelbase, uint32_t seq, uint64_t now_ms);
 
-    Refuse arm(uint64_t now_ms);        // rule 5
-    void   disarm(uint64_t now_ms);     // always sent
-    Refuse engage(uint64_t now_ms);     // armed + position: request GUIDED, then commands flow
-    void   disengage(uint64_t now_ms);  // zero, HOLD, IDLE
-    void   estop(uint64_t now_ms);      // zero, HOLD, forced disarm; latched
-    void   release(uint64_t now_ms);    // ESTOP / YIELDED -> IDLE
+    Refuse arm(uint64_t now_ms);        // rule 5; sent once, never forced
+    Refuse disarm(uint64_t now_ms);     // sent whenever the link is not DOWN
+    Refuse engage(uint64_t now_ms);     // IDLE, HOLD, armed, position, sticks: request GUIDED
+    void   disengage(uint64_t now_ms);  // zero; HOLD if the mode is ours; IDLE
+    void   estop(uint64_t now_ms);      // zero, HOLD, forced disarm, repeated until the heartbeat shows both; latched
+    Refuse release(uint64_t now_ms);    // YIELDED -> IDLE; ESTOP -> IDLE only once the e-stop is confirmed
     Refuse set_mode(uint32_t mode, uint64_t now_ms);   // HOLD, GUIDED, MANUAL only
 
     const VehicleState& state() const { return vs_; }
@@ -143,36 +161,64 @@ public:
     Ego ego(uint64_t now_ms) const;
     Link link() const { return link_; }
     Drive drive() const { return drive_; }
-    bool ekf_position_ok() const;
-    bool sticks_neutral() const;
+    bool ekf_position_ok() const;       // false when the EKF report is stale
+    bool sticks_neutral() const;        // false when the RC report is stale (and RC was requested)
+    bool rc_fresh() const;
+    bool estop_confirmed() const { return estop_confirmed_; }
+    size_t pending_commands() const { return slots_.size(); }
 
 private:
-    struct Pending { uint16_t command; float p[7]; uint8_t tries; uint64_t sent_ms; bool sent; };
-    void handle(const mav::Frame& f, uint64_t now);
+    // One slot per command key: a new request REPLACES a pending one of the same key (arm / disarm share
+    // 400, all modes share 176), so a superseded request is never sent again and an ACK is never taken
+    // for the wrong request.
+    struct Slot {
+        uint16_t command; uint32_t key2;      // key2: the message id for SET_MESSAGE_INTERVAL, else 0
+        float p1, p2; uint8_t max_tries, tries; bool sent; uint64_t sent_ms;
+    };
+    struct Stream { uint32_t id; float hz; uint64_t rx_ms; uint64_t req_ms; bool seen; bool requested; uint8_t asks; };
+
+    void enter(uint64_t now);
+    void leave();
+    uint64_t age(uint64_t t) const { return now_ >= t ? now_ - t : 0; }
+    void step();
+    void handle(const mav::Frame& f);
     template <class M> void tx(const M& m);
-    void command(uint16_t cmd, float p1 = 0, float p2 = 0, float p3 = 0, float p4 = 0, bool front = false);
-    void pump_commands(uint64_t now);
-    void request_streams();
+    void request(uint16_t cmd, float p1, float p2, uint8_t tries, uint32_t key2 = 0);
+    void purge_drive_requests();       // pending arm and GUIDED / MANUAL: gone
+    void pump_commands();
+    void request_streams(bool all);
     void send_setpoint(float v, float omega);
-    void set_link(Link l, uint64_t now);
-    void stop_driving(Drive to, Ev why, uint64_t now, bool hold);
+    void set_link(Link l);
+    void stop_driving(Drive to, Ev why, bool hold);
     void emit(Ev k, uint32_t code = 0, int32_t value = 0, std::string text = {});
+    Stream* stream(uint32_t id);
 
     Config cfg_; SendFn send_; EventFn ev_;
     mav::Parser parser_;
     VehicleState vs_;
+    uint64_t now_ = 0;
+    int depth_ = 0;                        // entries on the stack (callbacks may call back in)
+    std::vector<Event> evq_;
+    std::vector<uint8_t> rx_defer_;        // bytes fed from inside a parser callback
+    bool in_feed_ = false;
     Link link_ = Link::DOWN; Drive drive_ = Drive::IDLE;
     Ev last_reason_ = Ev::LINK_DOWN;
     uint8_t tx_seq_ = 0;
     uint64_t tx_frames_ = 0, setpoints_ = 0, clamped_ = 0, ack_timeouts_ = 0;
-    uint64_t last_hb_tx_ = 0, last_sp_tx_ = 0, last_stream_req_ = 0, link_since_ = 0;
-    std::deque<Pending> pending_;
+    bool hb_sent_ = false, sp_sent_ = false;
+    uint64_t last_hb_tx_ = 0, last_sp_tx_ = 0, link_since_ = 0;
+    std::vector<Slot> slots_;
+    std::vector<Stream> streams_;
     // the command
-    bool have_cmd_ = false; uint32_t cmd_seq_ = 0; uint64_t cmd_ms_ = 0;
+    bool have_cmd_ = false; uint64_t cmd_ms_ = 0;
+    bool have_seq_[2] = {false, false}; uint32_t cmd_seq_[2] = {0, 0};
     float cmd_v_ = 0, cmd_w_ = 0;      // clamped target
     float out_v_ = 0, out_w_ = 0;      // slewed output
-    uint64_t estop_retry_ms_ = 0, zero_until_ms_ = 0;
-    bool hold_on_return_ = false;      // the link went stale while we drove: HOLD when it returns
+    // the drive state's timers
+    uint64_t engage_ms_ = 0, active_ms_ = 0, zero_until_ms_ = 0, estop_ms_ = 0, estop_tx_ms_ = 0, stale_hold_ms_ = 0;
+    bool guided_acked_ = false, estop_tx_done_ = false, estop_confirmed_ = false;
+    bool zero_while_stale_ = false;    // the link went stale while we drove: zeros until DOWN, HOLD on return
+    bool hold_on_return_ = false;
 };
 
 }  // namespace mavcore

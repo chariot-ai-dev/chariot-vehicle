@@ -28,20 +28,7 @@ uint64_t wall_ns() {
 template <size_t N> void put(char (&dst)[N], const char* src) {
     std::snprintf(dst, N, "%s", src ? src : "");
 }
-const char* ev_name(mavcore::Ev k) {
-    using mavcore::Ev;
-    switch (k) {
-        case Ev::LINK_SYNC: return "LINK_SYNC"; case Ev::LINK_UP: return "LINK_UP";
-        case Ev::LINK_STALE: return "LINK_STALE"; case Ev::LINK_DOWN: return "LINK_DOWN";
-        case Ev::MODE: return "MODE"; case Ev::ARMED: return "ARMED"; case Ev::DISARMED: return "DISARMED";
-        case Ev::ENGAGED: return "ENGAGED"; case Ev::CMD_STALE: return "CMD_STALE";
-        case Ev::CMD_HOLD: return "CMD_HOLD"; case Ev::YIELD_MODE: return "YIELD_MODE";
-        case Ev::YIELD_DISARMED: return "YIELD_DISARMED"; case Ev::YIELD_STICKS: return "YIELD_STICKS";
-        case Ev::ESTOP: return "ESTOP"; case Ev::RELEASED: return "RELEASED"; case Ev::ACK: return "ACK";
-        case Ev::ACK_TIMEOUT: return "ACK_TIMEOUT"; case Ev::STATUSTEXT: return "STATUSTEXT";
-        default: return "CLAMPED";
-    }
-}
+const char* ev_name(mavcore::Ev k) { return mavcore::to_string(k); }
 
 void fill_reply(MavReply& r, mavcore::Refuse why, const mavcore::Terminator& t) {
     r.refuse = static_cast<decltype(r.refuse)>(static_cast<int>(why));
@@ -95,6 +82,7 @@ void MavCtrl::init(MavCtrlState& s) {
 
     pg_join<MavDriveCmd>();
     pg_join<AckermannCmd>();
+    pg_join<MavRequest>();
     {
         auto& hub = MavHub::instance();
         std::lock_guard<std::mutex> l(hub.mu);
@@ -120,6 +108,7 @@ void MavCtrl::handle_info(const char* info, MavCtrlState& s) {
 
     auto& t = *s.term;
     t.tick(now);
+    hub.transport.flush();                    // what the kernel did not take last time (whole frames only)
     const auto& vs = t.state();
 
     // EgoState: one per new position sample, only while the EKF has a position
@@ -171,6 +160,7 @@ void MavCtrl::handle_info(const char* info, MavCtrlState& s) {
         m.hb_age_ms = static_cast<uint32_t>(h.hb_age_ms > 0xFFFFFFFFull ? 0xFFFFFFFFull : h.hb_age_ms);
         m.rx_frames = h.rx.frames; m.rx_crc_errors = h.rx.crc_errors; m.rx_seq_gaps = h.rx.seq_gaps;
         m.rx_unknown = h.rx.unknown; m.rx_dropped_bytes = h.rx.dropped_bytes + hub.rx_overflow.load();
+        m.tx_dropped_frames = hub.transport.drops();
         m.tx_frames = h.tx_frames; m.setpoints = h.setpoints; m.clamped = h.clamped;
         m.ack_timeouts = h.ack_timeouts; m.reopens = hub.reopens.load();
         m.last_reason = static_cast<uint32_t>(h.last_reason);
@@ -191,26 +181,44 @@ void MavCtrl::handle_cast(const AckermannCmd& msg, MavCtrlState& s) {
     s.term->set_cmd_ackermann(msg.speed, msg.steer, s.wheelbase, ++s.ack_seq, now_ms());
 }
 
+namespace {
+mavcore::Refuse apply(mavcore::Terminator& t, const MavRequest& req) {
+    const uint64_t now = now_ms();
+    switch (static_cast<int>(req.kind)) {
+        case 0: return mavcore::Refuse::OK;                      // STATUS
+        case 1: return t.set_mode(req.mode, now);                // SET_MODE
+        case 2: return t.arm(now);                               // ARM
+        case 3: return t.disarm(now);                            // DISARM
+        case 4: return t.engage(now);                            // ENGAGE
+        case 5: t.disengage(now); return mavcore::Refuse::OK;    // DISENGAGE
+        case 6: t.estop(now); return mavcore::Refuse::OK;        // ESTOP
+        case 7: return t.release(now);                           // RELEASE
+        default: return mavcore::Refuse::UNKNOWN_REQUEST;
+    }
+}
+}  // namespace
+
+void MavCtrl::handle_cast(const MavRequest& req, MavCtrlState& s) {
+    if (!s.term) return;
+    const mavcore::Refuse why = apply(*s.term, req);
+    MavEvent m{};
+    m.ts_ms = now_ms();
+    m.kind = static_cast<decltype(m.kind)>(21);                  // MAV_EV_REPLY
+    put(m.name, mavcore::to_string(why));
+    m.code = static_cast<uint32_t>(req.kind); m.value = static_cast<int32_t>(why);
+    put(m.text, req.source);
+    broadcast_event_out_event(m);
+    if (static_cast<int>(req.kind) != 0)
+        std::fprintf(stderr, "[%s] request %d mode %u from '%s' (feed) -> %s\n", kNodeName,
+                     static_cast<int>(req.kind), req.mode, req.source, m.name);
+}
+
 MavReply MavCtrl::handle_call(const MavRequest& req, MavCtrlState& s) {
     MavReply r{};
     if (!s.term) { r.refuse = static_cast<decltype(r.refuse)>(1); put(r.reason, "LINK"); return r; }
     auto& t = *s.term;
-    const uint64_t now = now_ms();
-    mavcore::Refuse why = mavcore::Refuse::OK;
-    bool known = true;
-    switch (static_cast<int>(req.kind)) {
-        case 0: break;                                           // STATUS
-        case 1: why = t.set_mode(req.mode, now); break;          // SET_MODE
-        case 2: why = t.arm(now); break;                         // ARM
-        case 3: t.disarm(now); break;                            // DISARM
-        case 4: why = t.engage(now); break;                      // ENGAGE
-        case 5: t.disengage(now); break;                         // DISENGAGE
-        case 6: t.estop(now); break;                             // ESTOP
-        case 7: t.release(now); break;                           // RELEASE
-        default: known = false; break;
-    }
+    const mavcore::Refuse why = apply(t, req);
     fill_reply(r, why, t);
-    if (!known) { r.refuse = static_cast<decltype(r.refuse)>(10); put(r.reason, "UNKNOWN_REQUEST"); }
     if (static_cast<int>(req.kind) != 0)
         std::fprintf(stderr, "[%s] request %d mode %u from '%s' -> %s\n", kNodeName, static_cast<int>(req.kind),
                      req.mode, req.source, r.reason);

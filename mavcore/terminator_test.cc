@@ -23,7 +23,8 @@ struct FakeRover {
     // what it received
     std::vector<mav::CommandLong> cmds;
     std::vector<mav::SetPositionTargetLocalNed> sps; uint64_t last_sp_ms = 0;
-    int hb_rx = 0; uint8_t hb_comp = 0, hb_sys = 0;
+    int hb_rx = 0, foreign_ids = 0; uint8_t hb_comp = 0, hb_sys = 0;
+    uint8_t hb_type = 10; bool no_hb = false;
     mav::Parser parser; uint8_t seq = 0; uint64_t last_hb = 0; bool hb_sent = false;
     std::vector<uint8_t> out;
 
@@ -34,6 +35,8 @@ struct FakeRover {
     }
     void rx(const uint8_t* d, size_t k, uint64_t now) {
         parser.feed(d, k, [&](const mav::Frame& f) {
+            if (f.msgid != mav::Heartbeat::ID && f.msgid != mav::SetPositionTargetLocalNed::ID &&
+                f.msgid != mav::CommandLong::ID) ++foreign_ids;
             if (f.msgid == mav::Heartbeat::ID) { ++hb_rx; hb_comp = f.compid; hb_sys = f.sysid; }
             else if (f.msgid == mav::SetPositionTargetLocalNed::ID) {
                 sps.push_back(mav::SetPositionTargetLocalNed::unpack(f.payload)); last_sp_ms = now;
@@ -52,8 +55,8 @@ struct FakeRover {
         });
     }
     void step(uint64_t now) {
-        if (!hb_sent || now - last_hb >= 1000) {
-            mav::Heartbeat hb; hb.type = 10; hb.autopilot = 3; hb.custom_mode = mode;
+        if (!no_hb && (!hb_sent || now - last_hb >= 1000)) {
+            mav::Heartbeat hb; hb.type = hb_type; hb.autopilot = 3; hb.custom_mode = mode;
             hb.base_mode = uint8_t(0x01 | (armed ? 0x80 : 0)); hb.system_status = 4; hb.mavlink_version = 3;
             tx(hb); last_hb = now; hb_sent = true;
         }
@@ -81,11 +84,11 @@ struct FakeRover {
 };
 
 struct Rig {
-    uint64_t now = 1000;
+    uint64_t now;
     FakeRover r;
     std::vector<Event> evs;
     Terminator t;
-    explicit Rig(Config c = {}) : t(c, [this](const uint8_t* d, size_t k) { r.rx(d, k, now); },
+    explicit Rig(Config c = {}, uint64_t t0 = 1000) : now(t0), t(c, [this](const uint8_t* d, size_t k) { r.rx(d, k, now); },
                                     [this](const Event& e) { evs.push_back(e); }) {}
     void run(uint64_t ms) {
         for (uint64_t end = now + ms; now < end; now += 10) {
@@ -176,7 +179,7 @@ TEST(arm_rules) {
         CHECK(g.t.arm(g.now) == Refuse::EKF); }
     {   Rig g; g.r.ekf_flags = 0x1; g.up();           // attitude only: arming is allowed by default
         CHECK(g.t.arm(g.now) == Refuse::OK); g.run(300);
-        CHECK(g.r.armed); CHECK(g.t.state().armed == false || true);
+        CHECK(g.r.armed); g.run(1100); CHECK(g.t.state().armed);
         // the arm command is never forced
         for (auto& c : g.r.cmds) if (c.command == 400) CHECK_NEAR(c.param2, 0, 1e-9);
     }
@@ -290,7 +293,7 @@ TEST(rule2_autopilot_silent) {
     g.r.silent = true;
     int modes_before = g.r.count_cmd(176), arms_before = g.r.count_cmd(400);
     g.drive(0.5f, 0, 1400);
-    CHECK(g.t.link() == Link::UP || g.t.link() == Link::STALE);
+    CHECK(g.t.link() == Link::UP);                    // 1.4 s of silence is not yet stale
     g.drive(0.5f, 0, 800);
     CHECK(g.t.link() == Link::STALE); CHECK_EQ(g.count(Ev::LINK_STALE), 1);
     CHECK(g.t.drive() == Drive::IDLE);
@@ -313,7 +316,9 @@ TEST(rule2_autopilot_silent) {
 TEST(rule2_short_silence_then_hold_is_requested_on_return) {
     Rig g; g.engaged(); g.drive(0.5f, 0, 1000);
     g.r.silent = true; g.drive(0.5f, 0, 2500);
-    CHECK(g.t.link() == Link::STALE); CHECK_EQ(g.r.mode, uint32_t(GUIDED));   // the rover never heard a HOLD
+    CHECK(g.t.link() == Link::STALE);
+    CHECK_EQ(g.r.mode, uint32_t(HOLD));                 // one-way loss: the rover still hears, HOLD went out at once
+    g.r.mode = GUIDED;                                  // (as if it had not heard)
     g.r.silent = false; g.drive(0.5f, 0, 2500);
     CHECK(g.t.link() == Link::UP); CHECK(g.t.drive() == Drive::IDLE);
     CHECK_EQ(g.r.mode, uint32_t(HOLD));                 // the connector leaves the mode it had asked for
@@ -338,7 +343,12 @@ TEST(rule4_mode_changed_by_someone_else) {
     CHECK_EQ(g.r.sps.size(), n);                      // setpoints stopped at once
     CHECK_EQ(g.r.count_cmd(176, GUIDED), guided_reqs);   // GUIDED not asked again
     CHECK_EQ(g.r.mode, uint32_t(MANUAL));             // and the operator's mode is left alone
-    CHECK(g.t.engage(g.now) == Refuse::OK);           // an explicit engage is accepted again
+    // a new engage needs a release AND the operator's hand-back (HOLD): never out of MANUAL by itself
+    CHECK(g.t.engage(g.now) == Refuse::BUSY);
+    CHECK(g.t.release(g.now) == Refuse::OK);
+    CHECK(g.t.engage(g.now) == Refuse::MODE);
+    g.r.mode = HOLD; g.run(1100);
+    CHECK(g.t.engage(g.now) == Refuse::OK);
 }
 
 TEST(rule4_disarmed_while_driving) {
@@ -356,7 +366,7 @@ TEST(rule6_operator_sticks_in_guided) {
     CHECK(g.t.drive() == Drive::YIELDED); CHECK_EQ(g.count(Ev::YIELD_STICKS), 1);
     CHECK_EQ(g.r.mode, uint32_t(HOLD));
     CHECK_NEAR(g.r.sps.back().vx, 0, 1e-9);
-    for (auto& f : g.r.cmds) CHECK(f.command != 0);   // (and no RC override: the subset cannot even encode one)
+    CHECK_EQ(g.r.foreign_ids, 0);                     // nothing but heartbeat, COMMAND_LONG, setpoint was ever sent
 }
 
 TEST(rule6_no_rc_receiver_means_no_stick_veto) {
@@ -382,7 +392,7 @@ TEST(estop_zero_hold_forced_disarm_latched) {
     CHECK(g.t.arm(g.now) == Refuse::ESTOP); CHECK(g.t.engage(g.now) == Refuse::ESTOP);
     CHECK(g.t.set_mode(GUIDED, g.now) == Refuse::ESTOP);
     g.t.disengage(g.now); CHECK(g.t.drive() == Drive::ESTOP);
-    g.t.release(g.now);
+    CHECK(g.t.release(g.now) == Refuse::OK);
     CHECK(g.t.drive() == Drive::IDLE); CHECK(!g.r.armed);     // released, still disarmed
 }
 
@@ -410,12 +420,14 @@ TEST(estop_with_the_link_down_acts_when_it_returns) {
 
 TEST(unanswered_command_is_retried_then_reported) {
     Rig g; g.up(); g.r.drop_acks = true; g.r.ignore_cmds = true; g.r.cmds.clear();
-    CHECK(g.t.set_mode(GUIDED, g.now) == Refuse::OK);
+    g.r.mode = MANUAL; g.run(1100);
+    CHECK(g.t.set_mode(HOLD, g.now) == Refuse::OK);    // the safe direction is repeated
     g.run(2500);
     CHECK_EQ(g.r.count_cmd(176), 3);
-    CHECK_EQ(int(g.r.cmds[0].confirmation), 0); CHECK_EQ(int(g.r.cmds[2].confirmation), 2);
-    bool to = false; for (auto& e : g.evs) to |= e.kind == Ev::ACK_TIMEOUT && e.code == 176;
-    CHECK(to); CHECK_EQ(g.t.health(g.now).ack_timeouts, uint64_t(1));
+    std::vector<int> conf; for (auto& c : g.r.cmds) if (c.command == 176) conf.push_back(c.confirmation);
+    CHECK(conf == std::vector<int>({0, 1, 2}));
+    int to = 0; for (auto& e : g.evs) to += e.kind == Ev::ACK_TIMEOUT && e.code == 176;
+    CHECK_EQ(to, 1);
 }
 
 TEST(set_mode_only_hold_guided_manual) {
@@ -454,6 +466,267 @@ TEST(health_reports_counters) {
     CHECK(h.link == Link::UP); CHECK(h.drive == Drive::ACTIVE);
     CHECK(h.rx.frames > 100); CHECK_EQ(h.rx.crc_errors, uint64_t(0)); CHECK_EQ(h.rx.seq_gaps, uint64_t(0));
     CHECK(h.setpoints > 5); CHECK(h.hb_age_ms <= 1010);
+}
+
+// ---- edge cases -----------------------------------------------------
+static int nonzero_sps(const FakeRover& r, size_t from = 0) {
+    int n = 0; for (size_t i = from; i < r.sps.size(); ++i) n += r.sps[i].vx != 0 || r.sps[i].yaw_rate != 0; return n;
+}
+
+TEST(engage_refused_by_autopilot_ends_at_once_and_a_foreign_guided_is_not_adopted) {
+    Rig g; g.armed(); g.r.refuse_mode = true;
+    CHECK(g.t.engage(g.now) == Refuse::OK);
+    g.drive(0.5f, 0, 300);
+    CHECK(g.t.drive() == Drive::IDLE); CHECK_EQ(g.count(Ev::ENGAGE_FAILED), 1);
+    g.drive(0.5f, 0, 60000);                              // the gate keeps publishing for a minute
+    CHECK(g.t.drive() == Drive::IDLE);
+    g.r.refuse_mode = false; g.r.mode = GUIDED;           // the operator's GCS selects GUIDED
+    g.drive(0.5f, 0, 5000);
+    CHECK(g.t.drive() == Drive::IDLE); CHECK_EQ(nonzero_sps(g.r), 0);
+    CHECK_EQ(g.r.count_cmd(176, GUIDED), 1); CHECK_EQ(g.r.mode, uint32_t(GUIDED));
+}
+
+TEST(engage_unanswered_times_out_while_commands_flow) {
+    Rig g; g.armed(); g.r.ignore_cmds = true;
+    CHECK(g.t.engage(g.now) == Refuse::OK);
+    g.drive(0.5f, 0, 2900); CHECK(g.t.drive() == Drive::ENGAGING);
+    g.drive(0.5f, 0, 300);
+    CHECK(g.t.drive() == Drive::IDLE); CHECK_EQ(g.count(Ev::ENGAGE_FAILED), 1);
+    CHECK_EQ(g.r.count_cmd(176, GUIDED), 1);              // GUIDED is asked once, never repeated blindly
+    g.r.ignore_cmds = false; g.r.mode = GUIDED;
+    g.drive(0.5f, 0, 5000);
+    CHECK(g.t.drive() == Drive::IDLE); CHECK_EQ(nonzero_sps(g.r), 0); CHECK_EQ(g.t.pending_commands(), size_t(0));
+}
+
+TEST(engage_ack_lost_but_guided_shown_is_accepted) {
+    Rig g; g.armed(); g.r.drop_acks = true;
+    CHECK(g.t.engage(g.now) == Refuse::OK);
+    g.drive(0.5f, 0, 2000);
+    CHECK(g.t.drive() == Drive::ACTIVE); CHECK_EQ(g.r.count_cmd(176, GUIDED), 1);
+}
+
+TEST(a_command_from_before_active_never_moves_the_chair) {
+    Rig g; g.armed();
+    CHECK(g.t.engage(g.now) == Refuse::OK);
+    g.t.set_cmd(1.0f, 0, 1, g.now);                       // one command, then the publisher dies
+    g.run(4000);
+    CHECK_EQ(nonzero_sps(g.r), 0);
+    CHECK(g.t.drive() == Drive::IDLE); CHECK_EQ(g.r.mode, uint32_t(HOLD));
+}
+
+TEST(lost_arm_ack_then_disarm_stays_disarmed) {
+    Rig g; g.up(); g.r.drop_acks = true;
+    CHECK(g.t.arm(g.now) == Refuse::OK); g.run(100); CHECK(g.r.armed);
+    g.r.drop_acks = false;
+    CHECK(g.t.disarm(g.now) == Refuse::OK);
+    g.run(5000);
+    CHECK(!g.r.armed);
+    int arms = 0; for (auto& c : g.r.cmds) arms += c.command == 400 && c.param1 > 0.5f;
+    CHECK_EQ(arms, 1);
+}
+
+TEST(lost_guided_ack_then_disengage_ends_in_hold) {
+    Rig g; g.armed(); g.r.drop_acks = true;
+    CHECK(g.t.engage(g.now) == Refuse::OK); g.run(100);
+    g.r.drop_acks = false;
+    g.t.disengage(g.now); g.run(5000);
+    CHECK(g.t.drive() == Drive::IDLE); CHECK_EQ(g.r.mode, uint32_t(HOLD)); CHECK_EQ(g.r.count_cmd(176, GUIDED), 1);
+}
+
+TEST(an_arm_is_sent_once) {
+    Rig g; g.up(); g.r.ignore_cmds = true; g.r.cmds.clear();
+    CHECK(g.t.arm(g.now) == Refuse::OK); g.run(3000);
+    CHECK_EQ(g.r.count_cmd(400), 1); CHECK_EQ(g.count(Ev::ACK_TIMEOUT), 1);
+}
+
+TEST(stamps_ahead_of_the_tick_do_not_underflow) {
+    Rig g; g.engaged(); g.drive(0.5f, 0, 500);
+    for (int i = 0; i < 100; ++i) {                        // rx stamped 2..50 ms ahead of the tick's clock
+        g.r.step(g.now);
+        if (!g.r.out.empty()) { auto o = std::move(g.r.out); g.r.out.clear(); g.t.on_bytes(o.data(), o.size(), g.now + 2 + i % 49); }
+        g.t.set_cmd(0.5f, 0, ++g.seq, g.now + 30);
+        g.t.tick(g.now); g.now += 10;
+    }
+    CHECK(g.t.link() == Link::UP); CHECK(g.t.drive() == Drive::ACTIVE);
+    Rig h; h.up();
+    h.t.set_cmd(0.8f, 0, 1, h.now + 2);
+    CHECK(h.t.arm(h.now) == Refuse::CMD_NOT_ZERO);
+}
+
+TEST(clock_starting_at_zero_estop_goes_out_at_once) {
+    Rig g({}, 0); g.r.armed = true; g.r.mode = GUIDED;
+    g.run(100);
+    g.t.estop(g.now);
+    int forced = 0; for (auto& c : g.r.cmds) forced += c.command == 400 && c.param2 == 21196.0f;
+    CHECK_EQ(forced, 1); CHECK(!g.r.armed);
+}
+
+TEST(only_our_rover_is_the_autopilot) {
+    Rig g; g.r.silent = true;
+    auto hb = [&](uint8_t sys, uint8_t comp, uint8_t type, uint8_t ap) {
+        mav::Heartbeat h; h.type = type; h.autopilot = ap; h.custom_mode = 4;
+        uint8_t b[mav::kMaxFrame]; size_t k = mav::encode_msg(sys, comp, 0, h, b); g.t.on_bytes(b, k, g.now);
+    };
+    hb(7, 1, 2, 3); g.run(100);                            // another vehicle (a quadrotor), forwarded
+    hb(1, 1, 2, 3); g.run(100);                            // our system id but not a rover
+    hb(1, 190, 10, 3); g.run(100);                         // not the autopilot component
+    CHECK(g.t.link() == Link::DOWN); CHECK_EQ(int(g.t.state().vsysid), 0);
+    g.r.silent = false; g.run(1500);
+    CHECK(g.t.link() == Link::UP); CHECK_EQ(int(g.t.state().vsysid), 1);
+    for (auto& c : g.r.cmds) CHECK_EQ(int(c.target_system), 1);
+    hb(7, 1, 10, 3); g.run(1100);                          // a second rover's heartbeat mid-run: ignored
+    CHECK_EQ(int(g.t.state().vsysid), 1); CHECK_EQ(g.t.state().mode, uint32_t(HOLD));
+}
+
+TEST(rc_stream_stopping_while_driving_stops_the_chair) {
+    Rig g; g.engaged(); g.drive(0.5f, 0, 1000);
+    g.r.ignore_cmds = true;                                // and the re-request is not honoured either
+    g.r.interval_us.erase(mav::RcChannels::ID); g.r.rc[2] = 1900;
+    g.drive(0.5f, 0, 2500);
+    CHECK(g.t.drive() == Drive::IDLE); CHECK_EQ(g.count(Ev::DATA_STALE), 1);
+    CHECK(!g.t.sticks_neutral());                          // unknown is not neutral
+    size_t n = g.r.sps.size(); g.drive(0.5f, 0, 2000);
+    CHECK_EQ(nonzero_sps(g.r, n), 0);
+    CHECK(g.t.engage(g.now) != Refuse::OK);
+}
+
+TEST(ekf_stream_stopping_while_driving_stops_the_chair) {
+    Rig g; g.engaged(); g.drive(0.5f, 0, 1000);
+    g.r.ignore_cmds = true; g.r.interval_us.erase(mav::EkfStatusReport::ID);
+    g.drive(0.5f, 0, 2500);
+    CHECK(g.t.drive() == Drive::IDLE); CHECK_EQ(g.count(Ev::DATA_STALE), 1); CHECK(!g.t.ekf_position_ok());
+}
+
+TEST(arm_and_engage_need_fresh_rc_and_ekf_reports) {
+    {   Rig g; g.up(); g.r.ignore_cmds = true; g.r.interval_us.erase(mav::RcChannels::ID); g.run(2500);
+        CHECK(g.t.arm(g.now) == Refuse::STALE_DATA); }
+    {   Rig g; g.up(); g.r.ignore_cmds = true; g.r.interval_us.erase(mav::EkfStatusReport::ID); g.run(2500);
+        CHECK(g.t.arm(g.now) == Refuse::STALE_DATA); }
+    {   Config c; c.hz_rc = 0; Rig g(c); g.engaged(); CHECK(g.t.drive() == Drive::ACTIVE); }   // RC not requested: no veto
+}
+
+TEST(a_single_missing_stream_is_requested_again) {
+    Rig g; g.up(); g.run(1000);
+    g.r.interval_us.erase(mav::RcChannels::ID);
+    g.run(6000);
+    CHECK(g.r.interval_us.count(mav::RcChannels::ID) == 1); CHECK(g.t.rc_fresh());
+}
+
+TEST(requests_while_down_do_not_pile_up_or_fire_later) {
+    Rig g; g.up(); g.r.silent = true; g.run(7000);
+    CHECK(g.t.link() == Link::DOWN);
+    for (int i = 0; i < 100000; ++i) { g.t.disengage(g.now); CHECK(g.t.disarm(g.now) == Refuse::LINK); }
+    CHECK(g.t.pending_commands() <= 2);
+    g.r.cmds.clear(); g.r.mode = MANUAL; g.r.armed = true; g.r.silent = false;      // the operator drives
+    g.run(4000);
+    CHECK(g.t.link() == Link::UP);
+    CHECK_EQ(g.r.count_cmd(176), 0); CHECK_EQ(g.r.count_cmd(400), 0);
+    CHECK_EQ(g.r.mode, uint32_t(MANUAL)); CHECK(g.r.armed);
+}
+
+TEST(disengage_when_not_driving_sends_no_mode) {
+    Rig g; g.r.mode = MANUAL; g.up(); g.r.cmds.clear();
+    for (int i = 0; i < 50; ++i) { g.t.disengage(g.now); g.run(20); }
+    CHECK_EQ(g.r.count_cmd(176), 0); CHECK_EQ(g.r.mode, uint32_t(MANUAL));
+}
+
+TEST(release_waits_for_the_estop_to_be_seen) {
+    Rig g; g.engaged(); g.drive(0.5f, 0, 500);
+    g.r.ignore_cmds = true;                                // the e-stop frames are lost
+    g.t.estop(g.now); g.run(20);
+    CHECK(g.t.release(g.now) == Refuse::ESTOP); CHECK(g.t.drive() == Drive::ESTOP);
+    g.run(3000); CHECK(g.t.release(g.now) == Refuse::ESTOP);
+    g.r.ignore_cmds = false; g.run(1700);
+    CHECK(g.t.estop_confirmed()); CHECK(!g.r.armed);
+    CHECK(g.t.release(g.now) == Refuse::OK); CHECK(g.t.drive() == Drive::IDLE);
+}
+
+TEST(estop_called_every_tick_is_one_estop) {
+    Rig g; g.engaged(); g.drive(0.5f, 0, 500); g.r.cmds.clear();
+    for (int i = 0; i < 300; ++i) { g.t.estop(g.now); g.run(10); }
+    int forced = 0; for (auto& c : g.r.cmds) forced += c.command == 400 && c.param2 == 21196.0f;
+    CHECK(forced >= 1 && forced <= 4);                     // until the next heartbeat confirms, then silence
+    CHECK_EQ(g.count(Ev::ESTOP), 1);
+    CHECK_EQ(g.r.interval_us.size(), size_t(9)); CHECK(g.t.ego(g.now).valid);     // the streams survive
+}
+
+TEST(a_confirmed_estop_leaves_the_operator_alone) {
+    Rig g; g.engaged(); g.t.estop(g.now); g.run(1500); CHECK(g.t.estop_confirmed());
+    g.r.cmds.clear(); g.r.mode = MANUAL; g.r.armed = true;      // the operator takes the chair home
+    size_t n = g.r.sps.size();
+    g.run(5000);
+    CHECK_EQ(g.r.count_cmd(400), 0); CHECK_EQ(g.r.count_cmd(176), 0); CHECK_EQ(g.r.sps.size(), n);
+    CHECK(g.r.armed); CHECK(g.t.drive() == Drive::ESTOP);       // still latched on our side
+    CHECK(g.t.engage(g.now) == Refuse::ESTOP);
+}
+
+TEST(slew_goes_through_zero_and_keeps_its_limits) {
+    Rig g; g.engaged(); g.drive(0.8f, 0, 2000); g.r.sps.clear();
+    g.drive(-0.8f, 0, 3000);
+    bool neg = false;
+    for (size_t i = 1; i < g.r.sps.size(); ++i) {
+        const float a = g.r.sps[i - 1].vx, b = g.r.sps[i].vx;
+        if (a > 0) CHECK(b >= 0);                           // never across zero in one step
+        if (b < 0) neg = true;
+        if (a > 0 || (a == 0 && b == 0)) CHECK(a - b <= 2.5f * 0.06f + 1e-6f);     // decel
+        else CHECK(a - b <= 1.0f * 0.06f + 1e-6f);          // accel in the new direction
+    }
+    CHECK(neg); CHECK_NEAR(g.r.sps.back().vx, -0.8, 1e-5);
+}
+
+TEST(sequence_numbers_restart_wrap_and_two_feeds) {
+    Rig g; g.engaged();
+    // feed `n` commands 50 ms apart from seq `s0` on, of the drive or the Ackermann feed
+    auto feed = [&](float v, uint32_t s0, int n, bool ack = false, float steer = 0, float wb = 0.6f) {
+        for (int i = 0; i < n; ++i) {
+            if (ack) g.t.set_cmd_ackermann(v, steer, wb, s0 + uint32_t(i), g.now);
+            else g.t.set_cmd(v, 0, s0 + uint32_t(i), g.now);
+            g.run(50);
+        }
+    };
+    feed(0.3f, 5000000, 20);
+    feed(0.6f, 1, 20);                                       // the publisher restarted: accepted
+    CHECK_NEAR(g.r.sps.back().vx, 0.6, 1e-5);
+    feed(0.2f, 0xFFFFFFF0u, 16);
+    feed(0.1f, 0, 20);                                       // wrap
+    CHECK_NEAR(g.r.sps.back().vx, 0.1, 1e-5);
+    // the Ackermann feed has its own numbers: a small one is not "old" against the drive feed's
+    feed(0.7f, 3, 20, true);
+    CHECK_NEAR(g.r.sps.back().vx, 0.7, 1e-5);
+    g.t.set_cmd_ackermann(0.9f, 0.2f, 0.0f, 100, g.now); g.t.set_cmd_ackermann(0.9f, 0.2f, -1.0f, 101, g.now);
+    g.t.set_cmd_ackermann(0.9f, NAN, 0.6f, 102, g.now); g.run(100);
+    for (auto& s : g.r.sps) CHECK(s.vx <= 0.7f + 1e-5f);     // not commands
+}
+
+TEST(events_are_delivered_after_the_state_and_callbacks_may_call_back) {
+    Refuse seen = Refuse::LINK; bool armed_at_event = false;
+    uint64_t now = 1000; FakeRover r; Terminator* tp = nullptr;
+    Terminator t({}, [&](const uint8_t* d, size_t k) { r.rx(d, k, now); },
+                 [&](const Event& e) {
+                     if (e.kind == Ev::ARMED) { armed_at_event = tp->state().armed; seen = tp->engage(now); }
+                 });
+    tp = &t;
+    auto run = [&](uint64_t ms) { for (uint64_t end = now + ms; now < end; now += 10) {
+        r.step(now); if (!r.out.empty()) { auto o = std::move(r.out); r.out.clear(); t.on_bytes(o.data(), o.size(), now); } t.tick(now); } };
+    run(1500); CHECK(t.arm(now) == Refuse::OK); run(2500);
+    CHECK(armed_at_event); CHECK(seen == Refuse::OK); CHECK(t.drive() == Drive::ACTIVE);
+}
+
+TEST(one_lost_heartbeat_is_not_a_stale_link) {
+    Rig g; g.engaged(); g.drive(0.5f, 0, 500);
+    g.r.no_hb = true; g.drive(0.5f, 0, 2500);               // 2.5 s without heartbeat, telemetry flows
+    CHECK(g.t.link() == Link::UP); CHECK(g.t.drive() == Drive::ACTIVE);
+    g.drive(0.5f, 0, 1500);                                 // but mode and arming may not be older than 3.5 s
+    CHECK(g.t.link() == Link::STALE); CHECK(g.t.drive() == Drive::IDLE);
+}
+
+TEST(stale_link_zeros_and_hold_until_down) {
+    Rig g; g.engaged(); g.drive(0.5f, 0, 1000);
+    g.r.silent = true; g.r.cmds.clear(); g.r.mode = GUIDED;
+    g.drive(0.5f, 0, 1600); g.r.mode = GUIDED; size_t n = g.r.sps.size();
+    g.drive(0.5f, 0, 3000);                                 // STALE: zeros and HOLD keep going out
+    CHECK(g.r.sps.size() > n + 40); CHECK_EQ(nonzero_sps(g.r, n), 0);
+    CHECK(g.r.count_cmd(176, HOLD) >= 3); CHECK_EQ(g.r.count_cmd(176, GUIDED), 0); CHECK_EQ(g.r.count_cmd(400), 0);
 }
 
 CHECK_MAIN()

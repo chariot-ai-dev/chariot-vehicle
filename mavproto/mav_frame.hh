@@ -64,8 +64,8 @@ bool decode(const Frame& f, M& m) {
 
 struct ParserStats {
     uint64_t frames = 0;        // good frames of known messages
-    uint64_t unknown = 0;       // frames of messages outside the subset (checksum not verifiable)
-    uint64_t crc_errors = 0;
+    uint64_t unknown = 0;       // good frames of dialect messages outside the subset (not decoded)
+    uint64_t crc_errors = 0;    // a known id with a bad checksum or length (noise usually starts here)
     uint64_t dropped_bytes = 0; // bytes skipped while searching for a frame start
     uint64_t seq_gaps = 0;      // frames lost from the first source seen (sysid, compid), unknown ones included
 };
@@ -88,19 +88,23 @@ public:
             if (v2 && (p[2] & ~0x01u)) { ++i; ++st_.dropped_bytes; continue; }   // unknown incompat flag
             const size_t sig = (v2 && (p[2] & 0x01)) ? 13 : 0;
             const size_t total = hdr + len + 2 + sig;
+            if (left < hdr) break;
+            // judge the header before waiting for the body: a false start never holds the stream up
+            const uint32_t id = v2 ? (p[7] | (p[8] << 8) | (uint32_t(p[9]) << 16)) : p[5];
+            const FrameInfo* info = lookup_frame(id);
+            if (!info || len > info->len || (!v2 && len != info->min_len)) { ++i; ++st_.dropped_bytes; continue; }
             if (left < total) break;
             Frame f;
             f.v2 = v2; f.len = len;
             if (v2) { f.seq = p[4]; f.sysid = p[5]; f.compid = p[6];
                       f.msgid = p[7] | (p[8] << 8) | (uint32_t(p[9]) << 16); }
             else    { f.seq = p[2]; f.sysid = p[3]; f.compid = p[4]; f.msgid = p[5]; }
-            const MsgInfo* info = lookup(f.msgid);
-            if (!info) { ++st_.unknown; track_seq(f); i += total; continue; }
             const uint16_t crc = crc_acc(info->crc_extra, crc_x25(p + 1, hdr - 1 + len));
             const uint16_t got = p[hdr + len] | (p[hdr + len + 1] << 8);
-            if (crc != got || len > info->len || (!v2 && len != info->min_len)) {
+            if (crc != got) {
                 ++st_.crc_errors; ++i; ++st_.dropped_bytes; continue;        // resync one byte on
             }
+            if (!lookup(f.msgid)) { ++st_.unknown; track_seq(f); i += total; continue; }   // valid, not terminated here
             std::memcpy(f.payload, p + hdr, len);
             track_seq(f);
             ++st_.frames;
