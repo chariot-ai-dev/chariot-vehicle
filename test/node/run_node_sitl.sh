@@ -41,7 +41,7 @@ if [ "$MODEL" = chair ]; then   # the chair's plant as SITL's physics (UDP 9032 
     [ -x "$CHAIRSIM_SITL" ] || { echo "no $CHAIRSIM_SITL (bazel build //chairsim:chairsim_sitl in carla_ws)" >&2; exit 2; }
     SIM_PORT=$((9032 + 10 * INSTANCE))
     SIM_ARGS=(--model JSON --sim-address 127.0.0.1 --sim-port-out "$SIM_PORT")
-    SITL_PARM="$PKG/test/sitl/chair.parm${SITL_PARM:+,$SITL_PARM}"   # the chair's speed feed-forward
+    SITL_PARM="$WS/config/ardurover_chair.parm${SITL_PARM:+,$SITL_PARM}"   # THE chair parameter set (speed feed-forward)
 fi
 start_sitl() {       # waits for a TCP connection on serial0 before it boots; the same directory = the same eeprom
     ( cd "$RUN/sitl" && exec "$BIN" -S "${SIM_ARGS[@]}" --speedup 1 -I"$INSTANCE" \
