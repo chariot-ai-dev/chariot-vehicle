@@ -6,7 +6,10 @@
 # --build: codegen (gen-fc-lib, gen-fc) + bazel build first (theia install builds the binary anyway).
 # --keep : keep the run directory (logs) also after a pass.
 # Env: ARDUPILOT (checkout with build/sitl/bin/ardurover), CTR (the container's ctr.sh), INSTANCE (SITL
-# instance, default 5: TCP 5760 + 10 * INSTANCE), RUN (run directory; must be visible in the container).
+# instance, default 5: TCP 5760 + 10 * INSTANCE), RUN (run directory; must be visible in the container),
+# MODEL (rover-skid: ArduPilot's own skid rover | chair: the JSON physics backend = the CHAIR'S PLANT, carla_ws
+# chairsim_sitl on chariot_ws config/chair_plant.json = the same loop as the CARLA SIL's ChairSim, KINEMATIC-PLANT.md),
+# CHAIRSIM_SITL (the chairsim_sitl binary: carla_ws bazel-bin/chairsim/chairsim_sitl, host build).
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"; PKG="$(cd "$HERE/../.." && pwd)"
 : "${ARDUPILOT:=/path/to/chariot/ardupilot}"
@@ -17,6 +20,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"; PKG="$(cd "$HERE/../.." && pwd)"
 : "${RUN:=$CW_HOST_DATA/scratch/node-test/run-$(date +%Y%m%d-%H%M%S)}"
 BUILD=0; KEEP=0
 for a in "$@"; do case "$a" in --build) BUILD=1;; --keep) KEEP=1;; *) echo "unknown argument $a" >&2; exit 2;; esac; done
+: "${MODEL:=rover-skid}"
 BIN="$ARDUPILOT/build/sitl/bin/ardurover"
 [ -x "$BIN" ] || { echo "no $BIN" >&2; exit 2; }
 PORT=$((5760 + 10 * INSTANCE))
@@ -30,12 +34,25 @@ mkdir -p "$RUN/ctl" "$RUN/sitl"
 cin() { "$CTR" exec bash -lc "cd '$CPKG' && source local_setup.sh >/dev/null 2>&1 && export USE_BAZEL_VERSION=9.1.1 && $1"; }
 
 D="$ARDUPILOT/Tools/autotest/default_params"
-SITL_PID=""
+SITL_PID=""; PHYS_PID=""
+SIM_ARGS=(--model rover-skid)
+if [ "$MODEL" = chair ]; then   # the chair's plant as SITL's physics (UDP 9032 + 10 * INSTANCE)
+    : "${CHAIRSIM_SITL:=$WS/packages/carla_ws/bazel-bin/chairsim/chairsim_sitl}"
+    [ -x "$CHAIRSIM_SITL" ] || { echo "no $CHAIRSIM_SITL (bazel build //chairsim:chairsim_sitl in carla_ws)" >&2; exit 2; }
+    SIM_PORT=$((9032 + 10 * INSTANCE))
+    SIM_ARGS=(--model JSON --sim-address 127.0.0.1 --sim-port-out "$SIM_PORT")
+    SITL_PARM="$PKG/test/sitl/chair.parm${SITL_PARM:+,$SITL_PARM}"   # the chair's speed feed-forward
+fi
 start_sitl() {       # waits for a TCP connection on serial0 before it boots; the same directory = the same eeprom
-    ( cd "$RUN/sitl" && exec "$BIN" -S --model rover-skid --speedup 1 -I"$INSTANCE" \
-        --home 47.397742,8.545594,488,90 --defaults "$D/rover.parm,$D/rover-skid.parm,$PKG/test/sitl/wc.parm" \
+    ( cd "$RUN/sitl" && exec "$BIN" -S "${SIM_ARGS[@]}" --speedup 1 -I"$INSTANCE" \
+        --home 47.397742,8.545594,488,90 --defaults "$D/rover.parm,$D/rover-skid.parm,$PKG/test/sitl/wc.parm${SITL_PARM:+,$SITL_PARM}" \
         >> "$RUN/sitl.log" 2>&1 < /dev/null ) &
     SITL_PID=$!
+}
+start_phys() {
+    [ "$MODEL" = chair ] || return 0
+    "$CHAIRSIM_SITL" "$WS/config/chair_plant.json" --port "$SIM_PORT" --log "$RUN/plant.csv" >> "$RUN/chairsim.log" 2>&1 &
+    PHYS_PID=$!
 }
 stop_sitl() { [ -n "$SITL_PID" ] && { kill "$SITL_PID" 2>/dev/null; wait "$SITL_PID" 2>/dev/null; }; SITL_PID=""; }
 
@@ -46,6 +63,7 @@ cleanup() {
     touch "$RUN/ctl/stop"
     cin "theia stop >/dev/null 2>&1; cp install/central/supervisor.log '$RUN/supervisor.log' 2>/dev/null; cp /tmp/theia/app.log '$RUN/app.log' 2>/dev/null" || true
     stop_sitl
+    [ -n "$PHYS_PID" ] && { kill "$PHYS_PID" 2>/dev/null; wait "$PHYS_PID" 2>/dev/null; }
     if [ -n "$CFG_OLD" ]; then printf '%s\n' "$CFG_OLD" > "$CFG"; else rm -f "$CFG"; fi
     if [ "$RC" = 0 ] && [ "$KEEP" = 0 ]; then rm -rf "$RUN"; else echo "logs: $RUN"; fi
 }
@@ -66,6 +84,7 @@ cin 'artheia gen-manifest system/mavlink_tester/component.art manifest/mavlink/m
      theia install rig --machine central' > "$RUN/install.log" 2>&1 || { tail -30 "$RUN/install.log"; exit 2; }
 grep -q "tcp:$GW:$PORT" "$PKG/install/central/config/app.json" || { echo "the endpoint is not in install/central/config/app.json" >&2; exit 2; }
 
+start_phys
 start_sitl
 sleep 1
 kill -0 "$SITL_PID" 2>/dev/null || { cat "$RUN/sitl.log"; exit 2; }
