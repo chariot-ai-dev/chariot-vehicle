@@ -1,0 +1,24 @@
+name: vehicle
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  generated:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.10"}
+      - name: generated code is current (artheia at the Theia lock's submodule commit)
+        run: |
+          pip install "artheia @ git+https://github.com/perotheia/artheia.git@3c8e4a327843cb9b5eeb20f6a765f09f4b053605"
+          git clone -q https://github.com/chariot-ai-dev/chariot-contracts.git "$RUNNER_TEMP/contracts"
+          git -C "$RUNNER_TEMP/contracts" checkout -q cc917643ec7008ef67f54dd847a941cdb05a1db2
+          tools/gen_code.sh "$RUNNER_TEMP/contracts" --check
+      - name: mav_msgs.hh is what the pinned MAVLink definitions give
+        run: |
+          git clone -q --filter=blob:none --no-checkout https://github.com/ArduPilot/mavlink.git "$RUNNER_TEMP/mavlink"
+          git -C "$RUNNER_TEMP/mavlink" checkout -q 035ffa630d54de8e5fc0f4fafc32182287738819 -- message_definitions
+          python tools/gen_msgs.py "$RUNNER_TEMP/mavlink/message_definitions/v1.0" | diff - mavproto/mav_msgs.hh
+      - name: no tracked path overrides, sibling paths or host includes
+        run: "! grep -rnE 'local_path_override|\\.\\./\\.\\./theia|/usr/include|-l:lib' --include=MODULE.bazel --include=*.bazel --include=.bazelrc ."
+# The Bazel tests need Theia and chariot-contracts from the master lock; they run through the master
+# (profile vehicle-scope, ADR-006).

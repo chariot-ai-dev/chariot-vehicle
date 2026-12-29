@@ -12,7 +12,7 @@
 #include "impl/mav_hub.hh"
 #include "lib/MavCtrl.hh"
 
-namespace ara::mavlink {
+namespace ara::vehicle {
 
 namespace {
 constexpr size_t kRxLimit = 1 << 20;      // MavCtrl drains every 10 ms: 1 MiB is minutes of telemetry
@@ -56,4 +56,4 @@ void MavLink::do_loop() {
 
 void MavLink::do_stop() {}
 
-}  // namespace ara::mavlink
+}  // namespace ara::vehicle

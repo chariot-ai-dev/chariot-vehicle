@@ -1,5 +1,5 @@
 // MavCtrl: the MAVLink terminator as a Theia node. The rules are mavcore::Terminator's (unit-tested
-// without Theia, and against ArduRover SITL); this file maps them to the ports of system/mavlink/package.art.
+// without Theia, and against ArduRover SITL); this file maps them to the ports of system/vehicle/package.art.
 #include "lib/MavCtrl.hh"
 
 #include <chrono>
@@ -11,7 +11,7 @@
 #include "TimerService.hh"
 #include "impl/mav_hub.hh"
 
-namespace ara::mavlink {
+namespace ara::vehicle {
 
 namespace {
 
@@ -225,4 +225,4 @@ MavReply MavCtrl::handle_call(const MavRequest& req, MavCtrlState& s) {
     return r;
 }
 
-}  // namespace ara::mavlink
+}  // namespace ara::vehicle

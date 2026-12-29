@@ -9,7 +9,7 @@
 
 #include "mavcore/transport.hh"
 
-namespace ara::mavlink {
+namespace ara::vehicle {
 
 class MavCtrl;
 
@@ -23,4 +23,4 @@ struct MavHub {
     static MavHub& instance() { static MavHub h; return h; }
 };
 
-}  // namespace ara::mavlink
+}  // namespace ara::vehicle

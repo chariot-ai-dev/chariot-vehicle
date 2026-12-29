@@ -1,4 +1,4 @@
-# FIRST-TIME-ONLY (regenerated with --force). source: system/mavlink/package.art
+# FIRST-TIME-ONLY (regenerated with --force). source: system/vehicle/package.art
 #
 # Impl slice — handler bodies. The user owns this BUILD.bazel after
 # first emit (you may want to add per-FC test_*.cc files; gen-fc
@@ -11,9 +11,9 @@ package(default_visibility = ["//visibility:public"])
 # State structs (write-once, app-owned). A leaf header-only target so
 # BOTH the lib (which #includes "impl/<Node>_state.hh" as the GenServer
 # State type) and the impl can depend on it WITHOUT a lib<->impl cycle:
-#   mavlink_state  ←  lib  ←  impl
+#   vehicle_state  ←  lib  ←  impl
 cc_library(
-    name = "mavlink_state",
+    name = "vehicle_state",
     hdrs = [
         "MavCtrl_state.hh",
     ],
@@ -28,7 +28,7 @@ cc_library(
 )
 
 cc_library(
-    name = "mavlink_impl",
+    name = "vehicle_impl",
     srcs = [
         "MavCtrl_handlers.cc",
         "MavLink_handlers.cc",
@@ -41,7 +41,7 @@ cc_library(
         "-fPIC",
     ],
     deps = [
-        "//src/lib:mavlink_lib",
+        "//src/lib:vehicle_lib",
         "//mavcore",
     ],
 )

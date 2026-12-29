@@ -8,3 +8,9 @@ bazel-*
 *.pem
 __pycache__/
 .venv/
+.bazelrc.user
+.bazelrc.host
+MODULE.bazel.lock
+# the imported .art packages, linked in for code generation only (tools/gen_code.sh)
+/system/contracts
+/system/mavlink

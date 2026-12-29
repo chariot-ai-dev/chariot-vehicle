@@ -1,0 +1,12 @@
+# chariot-vehicle: the MAVLink connector (ADR-005). Built against Theia (`pero_theia`) and chariot-contracts,
+# which are not overridden here: the chariot master generates the resolution from its source lock (ADR-006); a
+# developer build uses the overlay printed by `chariot/scripts/lock.py dev-flags` in an untracked .bazelrc.user.
+module(name = "chariot_vehicle", version = "0.0.0")
+
+bazel_dep(name = "rules_cc", version = "0.2.17")
+
+# The platform: the runtime of the nodes, the nanopb rule, and nlohmann/json for mavcli.
+bazel_dep(name = "pero_theia", version = "0.1.0")
+
+# The messages: system.mavlink and system.contracts.
+bazel_dep(name = "chariot_contracts", version = "0.0.0")

@@ -7,7 +7,7 @@
 
 #include "mavcore/terminator.hh"
 
-namespace ara::mavlink {
+namespace ara::vehicle {
 
 struct MavCtrlState {
     std::unique_ptr<mavcore::Terminator> term;
@@ -21,4 +21,4 @@ struct MavCtrlState {
     int      last_link = -1, last_drive = -1;
 };
 
-}  // namespace ara::mavlink
+}  // namespace ara::vehicle

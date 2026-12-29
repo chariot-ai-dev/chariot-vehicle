@@ -1,0 +1,18 @@
+# Consuming-workspace Bazel config (mirrors the framework, host-only).
+build --enable_bzlmod
+build --incompatible_enable_cc_toolchain_resolution
+build --action_env=PATH
+# OPTIMIZED by default. Bazel's stock `fastbuild` is -O0 — unsafe for real-time
+# nodes (observed: a 20 Hz feed vs ~4 Hz -O0 planning → the brake landed late).
+# Keep frame pointers so libtombstone backtraces stay walkable at -O2. Debug
+# builds are explicit: `bazel build -c dbg //...`.
+build -c opt
+build --copt=-fno-omit-frame-pointer
+build:linux --cpu=k8
+build:linux --compiler=gcc
+build --config=linux
+
+# Developer overlays (chariot/scripts/lock.py dev-flags), never tracked.
+# This host: output root and caches (untracked, e.g. startup --output_user_root=...)
+try-import %workspace%/.bazelrc.host
+try-import %workspace%/.bazelrc.user
