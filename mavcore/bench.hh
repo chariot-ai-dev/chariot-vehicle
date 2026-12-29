@@ -21,6 +21,18 @@ using namespace mavcore;
 // one decoded frame as the autopilot would take it
 struct Got { uint32_t id; uint16_t cmd = 0; float p1 = 0, p2 = 0, vx = 0, w = 0; int sys = 0, comp = 0; uint64_t ms = 0; uint32_t date = 0; };
 
+// the terminator's view of the channel; time may pass while it asks
+struct Via : Channel {
+    Channel& c; std::function<void()> asked;
+    explicit Via(Channel& x) : c(x) {}
+    uint64_t now() override { return c.now(); }
+    bool current() override { return c.current(); }
+    bool unread() override { const bool u = c.unread(); if (asked) asked(); return u; }
+    Put  put(const uint8_t* d, size_t n) override { return c.put(d, n); }
+    Put  resume() override { return c.resume(); }
+    void spoil() override { c.spoil(); }
+};
+
 struct Bench {
     int m = -1, sl = -1;
     uint64_t now = 1000;
@@ -38,10 +50,11 @@ struct Bench {
     std::vector<uint8_t> raw;
     std::vector<Event> evs;
     Connector c{[this] { if (on_clock) on_clock(); return now; }};
+    Via via{c.channel()};
     Terminator t;
     uint8_t seq = 0;
 
-    explicit Bench(Config cfg = {}) : t(cfg, c.channel(), [this](const Event& e) { evs.push_back(e); if (on_event) on_event(e); }) {
+    explicit Bench(Config cfg = {}) : t(cfg, via, [this](const Event& e) { evs.push_back(e); if (on_event) on_event(e); }) {
         reopen();
     }
     ~Bench() { c.transport.close(); if (m >= 0) ::close(m); if (sl >= 0) ::close(sl); }

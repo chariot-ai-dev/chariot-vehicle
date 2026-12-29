@@ -375,6 +375,13 @@ TEST(the_same_sample_again_does_not_get_younger) {
     CHECK_EQ(b.t.state().att_ms, uint64_t(1200)); CHECK_EQ(b.t.state().pos_ms, uint64_t(1200)); CHECK(!b.t.ego(b.now).valid);
 }
 
+TEST(lost_frames_are_those_of_the_configured_autopilot) {
+    Bench b; mav::Heartbeat h; h.type = 6; h.autopilot = 8; h.mavlink_version = 3; uint8_t f[mav::kMaxFrame];      // a ground station is heard first
+    for (uint8_t seq : {0, 50, 100}) { const size_t n = mav::encode_msg(255, 190, seq, h, f); b.batch.insert(b.batch.end(), f, f + n); }
+    b.deliver(); b.up(); CHECK_EQ(b.t.health(b.now).rx.seq_gaps, uint64_t(0));
+    b.seq = uint8_t(b.seq + 3); b.rc(); CHECK_EQ(b.t.health(b.now).rx.seq_gaps, uint64_t(3));
+}
+
 TEST(a_late_sample_is_dropped_and_a_wrapped_clock_goes_on) {
     Bench b; b.up(); b.at(1200); b.good(HOLD); b.att(1200, 0.5f); b.pos(1200, 7); b.att(1150, 0.1f); b.pos(1150, 3); b.tick();
     CHECK_NEAR(b.t.state().yaw, 0.5, 1e-6); CHECK_NEAR(b.t.state().n, 7, 1e-6); CHECK(b.t.link() == Link::UP);

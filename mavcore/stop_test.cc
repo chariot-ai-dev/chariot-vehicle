@@ -786,6 +786,18 @@ TEST(no_time_passes_unnoticed_before_a_write) {
         b.at(1310); b.tick(); CHECK_EQ(too_old(b), 0);
     }
     CHECK(late >= 6);
+    // and after everything else has been looked at, right before the write: a new frame, the rest of one
+    for (int what = 0; what < 2; ++what) {
+        Bench b; b.active(); for (uint64_t s = 1060; s <= 1300; s += 10) { b.at(s); if (s % 50 == 0) b.good(GUIDED); if (s < 1300) b.tick(); }
+        b.got.clear(); if (what) { b.short_left = 30; b.tick(); b.short_left = -1; }
+        bool once = false; b.via.asked = [&] { if (!once) { once = true; b.now += 90; } };
+        b.at(1310); b.tick(); CHECK(once); CHECK_EQ(b.moving(), 0); CHECK_EQ(too_old(b), 0); CHECK(b.t.drive() == Drive::IDLE);
+    }
+    for (long cut : {10L, 44L + 20L}) {
+        Bench b; b.active(); b.got.clear(); b.at(1060); b.short_left = cut; b.t.disengage(b.now); b.got.clear(); b.short_left = 0;
+        b.at(cut == 10 ? 11040 : 1150); b.short_left = -1; bool once = false; b.via.asked = [&] { if (!once) { once = true; b.now += 20; } };
+        b.t.poll(b.now); CHECK(once); CHECK_EQ(b.cmds(176), 0); CHECK_EQ(b.rx.stats().crc_errors, uint64_t(1));
+    }
 }
 
 TEST(the_rest_of_a_stop_is_not_sent_into_silence_either) {
