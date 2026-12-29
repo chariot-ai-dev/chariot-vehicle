@@ -536,7 +536,7 @@ void Terminator::check_partial() {
 void Terminator::disconnected(uint64_t now) {
     enter(now);
     lost();                                              // samples, requests, unsent frames
-    parser_.reset(); marks_.clear(); rx_defer_.clear(); echoes_.clear();
+    parser_.reset(); marks_.clear(); rx_defer_.clear();
     conn_ms_ = now_; heard_ = false;
     hb_sent_ = sp_sent_ = false; hb_not_before_ = 0;     // the new connection hears from us at once
     out_.what = Frame::NONE; out_begun_ = false; arm_sent_ = mode_sent_ = false;

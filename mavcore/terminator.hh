@@ -164,7 +164,8 @@ struct VehicleState {
     Brake brake = Brake::UNKNOWN;
 };
 
-// The contract's ego frame: ENU at the drive-axle centre.
+// The contract's ego frame: ENU at the drive-axle centre. z is what the autopilot reports: its height above the EKF's origin,
+// neither above the ground (the contract's base_link) nor of the axle (the geometry master's). Nothing here converts it.
 struct Ego {
     bool   valid = false;        // position and attitude fresh and of the same moment, and the EKF reports a position
     double x = 0, y = 0, z = 0;  // m: east, north, up

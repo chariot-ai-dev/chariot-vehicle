@@ -1022,8 +1022,10 @@ TEST(a_date_is_never_younger_than_its_command) {
         Bench c; c.up(); c.at(1100); late(c, 5); for (uint64_t s = 1250; s <= 2050; s += 50) { c.at(s); late(c, s == 2000 ? 40 : 90); }
         c.got.clear(); c.at(at); c.t.estop(c.now); CHECK_EQ(c.sps().size(), size_t(1)); CHECK_EQ(check::nth(c.sps(), 0).date, uint32_t(at == 2099 ? at - 5 : at - 40));
     }
-    // read at 1100, handled at 1150: the time of the reading counts
-    Bench d; d.active(); d.got.clear(); d.at(1100); d.arrives([&] { late(d, 0); }); d.at(1150); d.t.poll(d.now); d.tick(); d.t.disengage(d.now); CHECK_EQ(check::last(d.sps()).date, 1150u);
+    // read at 2100, handled at 2150: the time of the reading counts
+    Bench d; d.up(); d.at(2100); d.arrives([&] { late(d, 0); }); d.at(2150); d.t.poll(d.now); d.tick(); d.got.clear(); d.t.estop(d.now); CHECK_EQ(check::nth(d.sps(), 0).date, 2150u);
+    // the wrap of the controller's clock is no restart: the best one from before it still counts
+    Bench w; w.lead = 2100; w.up(); w.at(2095); w.att(); w.at(2150); w.att(w.ctl() - 30); w.got.clear(); w.at(2160); w.t.estop(w.now); CHECK_EQ(check::nth(w.sps(), 0).date, 60u);
     // our clock stood still for 400 ms while the controller's ran (a suspend): older for a moment, never younger
     Bench e; e.active(); e.at(1100); e.att(); e.lead = -400; e.got.clear(); e.at(1110); e.t.disengage(e.now); CHECK_EQ(check::nth(e.sps(), 0).date, 1110u);
     e.at(1160); e.att(); e.tick(); CHECK_EQ(check::last(e.sps()).date, 1560u);
@@ -1117,6 +1119,15 @@ TEST(a_guided_that_takes_effect_after_a_takeover_is_undone) {
     // nor one that had taken effect: the GUIDED after the person's MANUAL is somebody else's
     Bench s; s.engaging(); s.at(1030); s.hb(GUIDED, true); s.at(1040); s.hb(MANUAL, true); s.got.clear(); s.at(1500); s.hb(GUIDED, true); s.tick(); CHECK_EQ(s.cmds(176), 0);
     Bench a; a.active(); a.at(1100); a.hb(MANUAL, true); a.at(1500); a.hb(GUIDED, true); a.tick(); CHECK_EQ(a.cmds(176), 0);
+    // the end of one engage is no reason to undo what follows the next: that one was in force, or it never left
+    Bench t; t.engaging(); t.at(1030); t.t.disengage(t.now); t.at(1040); t.hb(HOLD, true); t.at(1050); CHECK(t.t.engage(t.now) == Refuse::OK); t.tick(); t.at(1060); t.ack(176); t.hb(GUIDED, true); t.tick();
+    CHECK(t.t.drive() == Drive::ACTIVE); t.at(1100); t.hb(MANUAL, true); t.got.clear(); t.at(1500); t.hb(GUIDED, true); t.tick(); CHECK_EQ(t.cmds(176), 0);
+    Bench u; u.engaging(); u.at(1030); u.hb(GUIDED, true); u.at(1040); u.hb(MANUAL, true); CHECK(u.t.release(u.now) == Refuse::OK); u.at(1050); u.hb(HOLD, true); u.blocked = true;
+    CHECK(u.t.engage(u.now) == Refuse::OK); u.tick(); u.at(1060); u.hb(MANUAL, true); u.blocked = false; u.got.clear(); u.at(1500); u.hb(GUIDED, true); u.tick(); CHECK_EQ(u.cmds(176), 0);
+    // the times are those of the reading: a GUIDED of before ours had left, and one that is handled late
+    Bench v; v.engaging(); v.at(1005); v.arrives([&] { v.hb(GUIDED, true); }); v.at(1020); v.tick(); v.at(1030); v.hb(MANUAL, true); v.got.clear(); v.at(1500); v.hb(GUIDED, true); v.tick();
+    CHECK_EQ(v.cmds(176, float(HOLD)), 1);
+    Bench w; w.engaging(); w.at(1030); w.hb(MANUAL, true); w.got.clear(); w.at(4025); w.arrives([&] { w.hb(GUIDED, true); }); w.at(4035); w.t.poll(w.now); w.tick(); CHECK_EQ(w.cmds(176, float(HOLD)), 1);
 }
 
 // ---- 10. a forced disarm never reaches a chair that a person has taken meanwhile ----------------------------------------
@@ -1153,6 +1164,7 @@ TEST(one_that_never_left_waits_for_a_heartbeat_after_10_s) {
 TEST(on_a_new_connection_a_forced_disarm_waits_for_the_first_heartbeat) {
     auto start = [](Bench& b) { b.active(); b.at(1060); b.t.estop(b.now); b.at(1500); b.reopen(); b.got.clear(); b.at(1510); b.tick(); CHECK_EQ(forced(b), 0); CHECK(starts(order(b), "HZ")); };
     Bench b; start(b); run(b, 1900); CHECK_EQ(forced(b), 0); b.at(1910); b.hb(GUIDED, true); CHECK_EQ(forced(b), 1);      // it lets it go at once
+    run(b, 5000); CHECK_EQ(forced(b), 5);                          // and again: it is within the 10 s, and nobody was in the chair
     Bench c; start(c); c.at(1910); c.hb(MANUAL, true); run(c, 9000); CHECK_EQ(forced(c), 0); CHECK_EQ(withheld(c), 1); CHECK_EQ(c.t.health(c.now).stops & 1u, 1u);
     c.at(9010); c.hb(HOLD, true); CHECK_EQ(forced(c), 1);
     // none comes: not longer than one heartbeat period, for the link may fail in one direction
