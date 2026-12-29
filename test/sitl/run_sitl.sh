@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # run_sitl.sh: ArduRover SITL (skid steer) for the connector's test, then the test.
-#   test/sitl/run_sitl.sh [--nocompass] [--keep] [-- <sitl_test args>]
+#   ARDUPILOT=DIR RUN=DIR [INSTANCE=N] [SPEEDUP=N] test/sitl/run_sitl.sh [--nocompass] [--keep] [-- <sitl_test args>]
 # ARDUPILOT = an ArduPilot checkout with build/sitl/bin/ardurover (./waf configure --board sitl && ./waf rover).
+# SITL_TEST = the test program (default: bazel-bin/test/sitl/sitl_test of this repository; built through the chariot
+#   master: bazel build @chariot_vehicle//test/sitl:sitl_test). For test/cli/*.py also MAVCLI = the BENCH build
+#   (@chariot_vehicle//cli:mavcli_bench): both suites stream RC overrides.
 # --nocompass: the chair's sensor set (the ai64 board defaults: COMPASS_ENABLE 0, EK3_SRC1_YAW 8 = GPS-velocity yaw).
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"; PKG="$(cd "$HERE/../.." && pwd)"
-: "${ARDUPILOT:=/path/to/chariot/ardupilot}"
-: "${RUN:=${TMPDIR:-/tmp}/mavlink-sitl-$$}"
+: "${ARDUPILOT:?an ArduPilot checkout with build/sitl/bin/ardurover}"
+: "${RUN:?a directory for this run (removed at the end without --keep)}"
 : "${SPEEDUP:=1}"
 : "${INSTANCE:=0}"            # SITL instance: its TCP ports are 5760 + 10 * INSTANCE (+2 for the second link)
 NOCOMPASS=0; KEEP=0; ARGS=()

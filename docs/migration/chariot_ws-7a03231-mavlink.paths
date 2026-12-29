@@ -1,0 +1,17 @@
+packages/mavlink/mavproto/
+packages/mavlink/mavcore/
+packages/mavlink/src/impl/
+packages/mavlink/system/mavlink/package.art
+packages/mavlink/cli/mavcli.cc
+packages/mavlink/cli/README.md
+packages/mavlink/tools/
+packages/mavlink/test/check.hh
+packages/mavlink/test/sitl/BUILD.bazel
+packages/mavlink/test/sitl/run_sitl.sh
+packages/mavlink/test/sitl/sitl_test.cc
+packages/mavlink/test/sitl/wc-nocompass.parm
+packages/mavlink/test/sitl/wc.parm
+packages/mavlink/test/node/
+packages/mavlink/test/cli/
+packages/mavlink/==>
+system/mavlink/package.art==>system/vehicle/package.art

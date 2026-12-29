@@ -1,0 +1,6 @@
+# git filter-repo --replace-text, with the left-hand sides that were private described, not quoted
+regex:<a private IPv4 address, the unreachable host of a transport test>==>192.0.2.1
+regex:<the data path of a development host>==>/path/to/chariot
+regex:CPU on [a-z]+ \(x86\)==>CPU on an x86 host
+regex:the bench pattern [a-z]+ needs==>the bench pattern
+regex:<the heading of the edge-case section of terminator_test.cc>==>edge cases

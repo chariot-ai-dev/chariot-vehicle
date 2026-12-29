@@ -1,62 +1,63 @@
 #!/usr/bin/env bash
-# run_node_sitl.sh: the NODE-LEVEL test. MavCtrl + MavLink under the Theia supervisor (MavlinkTesterRig, in
-# the build container) against ArduRover SITL (on the HOST: the host's build does not run in the container),
-# driven over TIPC by test/node/node_sitl.py (in the container). Exit code = the test's.
+# run_node_sitl.sh: the NODE-LEVEL test. MavCtrl + MavLink under the Theia supervisor against ArduRover SITL,
+# driven over TIPC by test/node/node_sitl.py. The composition of the two nodes (MavlinkTester, MavlinkTesterRig)
+# is the chariot master's (system/mavlink_tester): this repository has no composition. The stack and the probe run
+# in the build container, SITL on the HOST (the host's build does not run in the container). Exit code = the test's.
 #   test/node/run_node_sitl.sh [--build] [--keep]
-# --build: codegen (gen-fc-lib, gen-fc) + bazel build first (theia install builds the binary anyway).
+# --build: codegen (artheia gen-fc of the master's tester) + bazel build first; without it `theia install` builds.
 # --keep : keep the run directory (logs) also after a pass.
-# Env: ARDUPILOT (checkout with build/sitl/bin/ardurover), CTR (the container's ctr.sh), INSTANCE (SITL
-# instance, default 5: TCP 5760 + 10 * INSTANCE), RUN (run directory; must be visible in the container),
-# MODEL (rover-skid: ArduPilot's own skid rover | chair: the JSON physics backend = the CHAIR'S PLANT, carla_ws
-# chairsim_sitl on chariot_ws config/chair_plant.json = the same loop as the CARLA SIL's ChairSim, KINEMATIC-PLANT.md),
-# CHAIRSIM_SITL (the chairsim_sitl binary: carla_ws bazel-bin/chairsim/chairsim_sitl, host build).
+# Required (every path must be the same inside and outside the container):
+#   WS          a chariot master checkout with system/mavlink_tester and manifest/mavlink_tester
+#   CONTRACTS   a chariot-contracts checkout at the commit WS locks. This repository must be at the commit WS locks, or
+#               be put in its place with an untracked $WS/.bazelrc.user (chariot scripts/lock.py dev-flags)
+#   THEIA_ROOT  a Theia checkout with its environment (env.sh), at the commit WS locks
+#   ARDUPILOT   an ArduPilot checkout with build/sitl/bin/ardurover
+#   CTR         the container's script: `$CTR up`, `$CTR exec <command ...>`     CW_CTR  the container's name
+#   SERVICES    a command in the container that starts etcd and iox-roudi, for when they do not run yet
+#   RUN         the run directory
+# Optional: INSTANCE (SITL instance, default 5: TCP 5760 + 10 * INSTANCE). Another simulated vehicle:
+#   SITL_ARGS   replaces `--model rover-skid`    SITL_PARM  more parameter files (comma-separated), after wc.parm
+#   PHYS_CMD    a host command to run beside SITL: the physics of `--model JSON`
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"; PKG="$(cd "$HERE/../.." && pwd)"
-: "${ARDUPILOT:=/path/to/chariot/ardupilot}"
-: "${CW_HOST_DATA:=/path/to/chariot}"
-: "${CTR:=$CW_HOST_DATA/ctr.sh}"
-: "${CW_CTR:=chariot-ws}"
-: "${INSTANCE:=5}"
-: "${RUN:=$CW_HOST_DATA/scratch/node-test/run-$(date +%Y%m%d-%H%M%S)}"
+: "${WS:?}" "${CONTRACTS:?}" "${THEIA_ROOT:?}" "${ARDUPILOT:?}" "${CTR:?}" "${CW_CTR:?}" "${SERVICES:?}" "${RUN:?}"
+: "${INSTANCE:=5}" "${SITL_ARGS:=--model rover-skid}" "${PHYS_CMD:=}"
 BUILD=0; KEEP=0
 for a in "$@"; do case "$a" in --build) BUILD=1;; --keep) KEEP=1;; *) echo "unknown argument $a" >&2; exit 2;; esac; done
-: "${MODEL:=rover-skid}"
 BIN="$ARDUPILOT/build/sitl/bin/ardurover"
 [ -x "$BIN" ] || { echo "no $BIN" >&2; exit 2; }
+[ -f "$WS/system/mavlink_tester/component.art" ] || { echo "no $WS/system/mavlink_tester/component.art" >&2; exit 2; }
 PORT=$((5760 + 10 * INSTANCE))
-WS="$(cd "$PKG/../.." && pwd)"                                   # chariot_ws
-CPKG="$CW_HOST_DATA/stack/chariot_ws/${PKG#"$WS"/}"              # the package as the container sees it
 "$CTR" up || exit 2
 GW="$(docker inspect "$CW_CTR" -f '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}')"
 [ -n "$GW" ] || { echo "no docker gateway for $CW_CTR" >&2; exit 2; }
 ss -ltn 2>/dev/null | grep -q ":$PORT " && { echo "TCP $PORT is in use (another SITL instance $INSTANCE?)" >&2; exit 2; }
 mkdir -p "$RUN/ctl" "$RUN/sitl"
-cin() { "$CTR" exec bash -lc "cd '$CPKG' && source local_setup.sh >/dev/null 2>&1 && export USE_BAZEL_VERSION=9.1.1 && $1"; }
+cin() { "$CTR" exec bash -lc "cd '$WS' && source '$THEIA_ROOT/env.sh' >/dev/null 2>&1 && export THEIA_WORKSPACE='$WS' && $1"; }
+
+# the .art packages the composition imports (artheia resolves an import beside the importing package): links in WS,
+# ignored there
+link() { [ -e "$2" ] && [ ! -L "$2" ] && { echo "$2 exists and is not a link" >&2; exit 2; }; ln -sfn "$1" "$2"; }
+link "$PKG/system/vehicle" "$WS/system/vehicle"
+link "$CONTRACTS/system/contracts" "$WS/system/contracts"
+link "$CONTRACTS/system/mavlink" "$WS/system/mavlink"
 
 D="$ARDUPILOT/Tools/autotest/default_params"
 SITL_PID=""; PHYS_PID=""
-SIM_ARGS=(--model rover-skid)
-if [ "$MODEL" = chair ]; then   # the chair's plant as SITL's physics (UDP 9032 + 10 * INSTANCE)
-    : "${CHAIRSIM_SITL:=$WS/packages/carla_ws/bazel-bin/chairsim/chairsim_sitl}"
-    [ -x "$CHAIRSIM_SITL" ] || { echo "no $CHAIRSIM_SITL (bazel build //chairsim:chairsim_sitl in carla_ws)" >&2; exit 2; }
-    SIM_PORT=$((9032 + 10 * INSTANCE))
-    SIM_ARGS=(--model JSON --sim-address 127.0.0.1 --sim-port-out "$SIM_PORT")
-    SITL_PARM="$WS/config/ardurover_chair.parm${SITL_PARM:+,$SITL_PARM}"   # THE chair parameter set (speed feed-forward)
-fi
 start_sitl() {       # waits for a TCP connection on serial0 before it boots; the same directory = the same eeprom
-    ( cd "$RUN/sitl" && exec "$BIN" -S "${SIM_ARGS[@]}" --speedup 1 -I"$INSTANCE" \
+    ( cd "$RUN/sitl" && exec "$BIN" -S $SITL_ARGS --speedup 1 -I"$INSTANCE" \
         --home 47.397742,8.545594,488,90 --defaults "$D/rover.parm,$D/rover-skid.parm,$PKG/test/sitl/wc.parm${SITL_PARM:+,$SITL_PARM}" \
         >> "$RUN/sitl.log" 2>&1 < /dev/null ) &
     SITL_PID=$!
 }
 start_phys() {
-    [ "$MODEL" = chair ] || return 0
-    "$CHAIRSIM_SITL" "$WS/config/chair_plant.json" --port "$SIM_PORT" --log "$RUN/plant.csv" >> "$RUN/chairsim.log" 2>&1 &
+    [ -n "$PHYS_CMD" ] || return 0
+    bash -c "exec $PHYS_CMD" >> "$RUN/phys.log" 2>&1 &
     PHYS_PID=$!
 }
 stop_sitl() { [ -n "$SITL_PID" ] && { kill "$SITL_PID" 2>/dev/null; wait "$SITL_PID" 2>/dev/null; }; SITL_PID=""; }
 
-CFG="$PKG/deploy/config/central/app.json"                        # the node's config override: the endpoint
+CFG="$WS/deploy/config/central/app.json"                        # the node's config override: the endpoint
 CFG_OLD=""; [ -f "$CFG" ] && CFG_OLD="$(cat "$CFG")"
 RC=1
 cleanup() {
@@ -73,16 +74,14 @@ mkdir -p "$(dirname "$CFG")"
 printf '{"nodes": {"mav_ctrl": {"endpoint": "tcp:%s:%s"}}}\n' "$GW" "$PORT" > "$CFG"
 
 # the container: etcd + RouDi, no earlier stack, (codegen + build), manifest, install
-cin 'pgrep -x etcd >/dev/null && pgrep -x iox-roudi >/dev/null || (cd $CW_DATA/setup && ./30-etcd.sh && ./35-roudi.sh) >/dev/null 2>&1; theia stop >/dev/null 2>&1; true'
+cin "pgrep -x etcd >/dev/null && pgrep -x iox-roudi >/dev/null || ($SERVICES) >/dev/null 2>&1; theia stop >/dev/null 2>&1; true"
 if [ "$BUILD" = 1 ]; then
-    cin '(cd ../contracts && artheia gen-fc-lib system/contracts/package.art --out src --proto-out proto --ns ara::contracts) &&
-         artheia gen-fc-lib system/mavlink/package.art --out src --proto-out proto --ns ara::mavlink &&
-         artheia gen-fc system/mavlink_tester/component.art --out apps --proto-out proto &&
+    cin 'artheia gen-fc system/mavlink_tester/component.art --out apps --proto-out proto &&
          bazel build //apps/MavlinkTester/main:all' > "$RUN/build.log" 2>&1 || { tail -30 "$RUN/build.log"; exit 2; }
 fi
-cin 'artheia gen-manifest system/mavlink_tester/component.art manifest/mavlink/manifest.py && theia manifest rig &&
-     theia install rig --machine central' > "$RUN/install.log" 2>&1 || { tail -30 "$RUN/install.log"; exit 2; }
-grep -q "tcp:$GW:$PORT" "$PKG/install/central/config/app.json" || { echo "the endpoint is not in install/central/config/app.json" >&2; exit 2; }
+cin 'artheia gen-manifest system/mavlink_tester/component.art manifest/mavlink_tester/manifest.py &&
+     theia manifest mavlink_tester && theia install mavlink_tester --machine central' > "$RUN/install.log" 2>&1 || { tail -30 "$RUN/install.log"; exit 2; }
+grep -q "tcp:$GW:$PORT" "$WS/install/central/config/app.json" || { echo "the endpoint is not in install/central/config/app.json" >&2; exit 2; }
 
 start_phys
 start_sitl
@@ -98,7 +97,7 @@ CTL_PID=$!
 SITL_PID=""                                                      # the control loop owns SITL from here
 
 cin ': > install/central/supervisor.log; theia start central -d' > "$RUN/start.log" 2>&1 || { tail -5 "$RUN/start.log"; }
-cin "python3 -u test/node/node_sitl.py --fresh --sitl-ctl '$RUN/ctl'" 2>&1 | tee "$RUN/test.log"
+cin "VEHICLE_ART='$WS/system/vehicle/package.art' CONTRACTS='$CONTRACTS' python3 -u '$HERE/node_sitl.py' --fresh --sitl-ctl '$RUN/ctl'" 2>&1 | tee "$RUN/test.log"
 RC=${PIPESTATUS[0]}
 touch "$RUN/ctl/stop"; wait "$CTL_PID" 2>/dev/null
 if [ "$RC" != 0 ]; then

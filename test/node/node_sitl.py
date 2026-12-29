@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""node_sitl.py: the NODE-LEVEL test of the mavlink package.
+"""node_sitl.py: the NODE-LEVEL test of the vehicle nodes.
 
-MavCtrl + MavLink run under the Theia supervisor (the MavlinkTesterRig) and talk to ArduRover SITL; this
+MavCtrl + MavLink run under the Theia supervisor (the MavlinkTesterRig of the
+chariot master) and talk to ArduRover SITL; this
 probe drives them over TIPC only, the way a consuming workspace would:
   * MavCtlIf.Request            a clientServer call to MavCtrl's mux (0xD07D2601)
   * MavDriveCmd                 published on its pg group (TIPC name-sequence multicast, as a sender port does)
@@ -9,6 +10,9 @@ probe drives them over TIPC only, the way a consuming workspace would:
 
 Run by test/node/run_node_sitl.sh (which starts SITL on the host and the rig in the container). Alone,
 against a stack that is already up:   python3 test/node/node_sitl.py [--instance N]
+Environment: VEHICLE_ART (system/vehicle/package.art in a tree where the imported packages resolve too; default:
+this repository's, with links system/contracts and system/mavlink), CONTRACTS (a chariot-contracts checkout;
+default: beside this repository).
   --fresh           SITL was booted by this run: the "no EgoState before the EKF has a position" step is
                     then mandatory (without it the step is SKIPPED when the EKF already has a position)
   --sitl-ctl DIR    the SITL control directory of run_node_sitl.sh (touch DIR/kill, DIR/start; the host
@@ -27,8 +31,9 @@ import time
 from collections import deque
 from pathlib import Path
 
-PKG = Path(__file__).resolve().parents[2]            # packages/mavlink
-CONTRACTS = PKG.parent / "contracts"
+PKG = Path(__file__).resolve().parents[2]            # the repository
+CONTRACTS = Path(os.environ.get("CONTRACTS") or PKG.parent / "chariot-contracts")
+ART = os.environ.get("VEHICLE_ART") or str(PKG / "system/vehicle/package.art")
 
 LINK = {0: "DOWN", 1: "SYNC", 2: "UP", 3: "STALE"}
 DRIVE = {0: "IDLE", 1: "ENGAGING", 2: "ACTIVE", 3: "ZEROING", 4: "YIELDED", 5: "ESTOP"}
@@ -56,11 +61,11 @@ class Rig:
 
     def __init__(self, instance: int):
         from artheia.gen_server.probe import ArtheiaContext, wire
-        from artheia.gen_server.probe.codec import Codec
         from artheia.gen_server.probe.pg import PgProbe
         import dataclasses
         self.wire = wire
-        self.ctx = ArtheiaContext(str(PKG / "system/mavlink/package.art"), proto_root=str(PKG / "proto"))
+        # every message is a contract: system.mavlink and system.contracts, both in chariot-contracts
+        self.ctx = ArtheiaContext(ART, proto_root=str(CONTRACTS / "proto"))
         ref = self.ctx.ref("MavCtrl")
         # `theia start --instance N` shifts every node's TIPC instance by N
         self.target = dataclasses.replace(ref, tipc_instance=ref.tipc_instance + instance) if instance else ref
@@ -69,8 +74,7 @@ class Rig:
                                              name="node_sitl").start()
         self.pg = PgProbe(self.probe, node_name="node_sitl-%d" % os.getpid(), sup_instance_=instance)
         self.pg.start_keepalive()                    # a group member is watched by the supervisor
-        codecs = {"system.mavlink": self.ctx.codec, "system.contracts": Codec(CONTRACTS / "proto")}
-        self.cls = {n: codecs[pkg]._message_class(pkg, flat) for n, (pkg, flat) in FEEDS.items()}
+        self.cls = {n: self.ctx.codec._message_class(pkg, flat) for n, (pkg, flat) in FEEDS.items()}
         self.cmd_cls = self.ctx.codec._message_class("system.mavlink", CMD_WIRE)
         self.lock = threading.Lock()
         self.q = {n: deque(maxlen=20000) for n in FEEDS}     # (rx monotonic s, message)
