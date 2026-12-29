@@ -1,4 +1,4 @@
-// terminator_test: the connector's rules (docs/WC-DESIGN.md section 3) against a scripted autopilot,
+// terminator_test: the connector's rules (README.md, "Rules") against a scripted autopilot,
 // on a simulated clock.
 #include <cmath>
 #include <map>
@@ -728,5 +728,117 @@ TEST(stale_link_zeros_and_hold_until_down) {
     CHECK(g.r.sps.size() > n + 40); CHECK_EQ(nonzero_sps(g.r, n), 0);
     CHECK(g.r.count_cmd(176, HOLD) >= 3); CHECK_EQ(g.r.count_cmd(176, GUIDED), 0); CHECK_EQ(g.r.count_cmd(400), 0);
 }
+
+// ---- pinned behaviours --------------------------------------------------------------------------------
+// What the connector does today, taken over unchanged (README.md, "Behaviours to know"). These cases say
+// what IS, not what is wanted: whoever changes one of these behaviours changes its case in the same commit.
+
+static int forced_disarms(const FakeRover& r) {
+    int k = 0; for (auto& c : r.cmds) k += c.command == 400 && c.param1 == 0 && c.param2 == 21196.0f;
+    return k;
+}
+
+// 1. An e-stop acts in every mode, also while the passenger drives in MANUAL.
+TEST(pinned_estop_forces_disarm_and_hold_out_of_the_passengers_manual) {
+    Rig g; g.r.mode = MANUAL; g.r.armed = true; g.r.rc[2] = 1800; g.up(); g.r.cmds.clear();
+    g.r.ignore_cmds = true;
+    g.t.estop(g.now); g.run(4000);
+    CHECK_EQ(forced_disarms(g.r), 8);                       // both, every 500 ms, until a heartbeat shows them
+    CHECK_EQ(g.r.count_cmd(176, HOLD), 8);
+    CHECK_EQ(g.r.count_cmd(176), 8); CHECK_EQ(g.r.count_cmd(400), 8);
+    g.r.ignore_cmds = false; g.run(2000);
+    CHECK(!g.r.armed); CHECK_EQ(g.r.mode, uint32_t(HOLD)); CHECK(g.t.estop_confirmed());
+    g.r.cmds.clear(); g.run(3000); CHECK_EQ(forced_disarms(g.r), 0);
+}
+
+// 2. Disarm and the three modes are accepted while the passenger drives in MANUAL: nothing asks who drives.
+TEST(pinned_disarm_and_mode_requests_are_taken_while_the_passenger_drives) {
+    auto manual = [](Rig& g) { g.r.mode = MANUAL; g.r.armed = true; g.r.rc[2] = 1800; g.up(); g.r.cmds.clear(); };
+    {   Rig g; manual(g); CHECK(g.t.disarm(g.now) == Refuse::OK); g.run(100);
+        CHECK(!g.r.armed); CHECK_EQ(g.r.count_cmd(400), 1); CHECK_EQ(forced_disarms(g.r), 0); }   // not forced
+    for (uint32_t m : {uint32_t(HOLD), uint32_t(GUIDED)}) {
+        Rig g; manual(g); CHECK(g.t.set_mode(m, g.now) == Refuse::OK); g.run(100);
+        CHECK_EQ(g.r.mode, m); CHECK(g.t.drive() == Drive::IDLE);
+    }
+    {   Rig g; manual(g); g.r.mode = HOLD; g.run(1100);
+        CHECK(g.t.set_mode(MANUAL, g.now) == Refuse::OK); g.run(100); CHECK_EQ(g.r.mode, uint32_t(MANUAL)); }
+    // arm and engage are the ones that do ask
+    {   Rig g; manual(g); CHECK(g.t.arm(g.now) == Refuse::MODE); CHECK(g.t.engage(g.now) == Refuse::MODE); }
+}
+
+// 3. Sticks moved in GUIDED: the connector asks for HOLD itself, up to three times. It learns the mode from the
+//    1 Hz heartbeat, so a passenger who takes over with stick AND mode switch can be put back into HOLD.
+TEST(pinned_stick_yield_requests_hold_and_can_undo_a_switch_to_manual) {
+    Rig g; g.engaged(); g.drive(0.5f, 0, 1000); g.r.cmds.clear();
+    g.run(50);
+    g.r.last_hb = g.now; g.r.mode = MANUAL; g.r.rc[2] = 1800;       // just after a heartbeat
+    g.drive(0.5f, 0, 300);
+    CHECK(g.t.drive() == Drive::YIELDED); CHECK_EQ(g.count(Ev::YIELD_STICKS), 1);
+    CHECK_EQ(g.r.count_cmd(176, HOLD), 1); CHECK_EQ(g.r.mode, uint32_t(HOLD));
+    {   Rig h; h.engaged(); h.drive(0.5f, 0, 1000); h.r.cmds.clear();
+        h.r.ignore_cmds = true; h.r.rc[2] = 1800; h.drive(0.5f, 0, 4000);
+        CHECK_EQ(h.r.count_cmd(176, HOLD), 3); CHECK_EQ(h.r.count_cmd(176), 3); }
+}
+
+// 4. A link that goes stale while driving: HOLD at once, then every second with zero setpoints, until DOWN.
+TEST(pinned_stale_link_hold_is_repeated_each_second_until_down) {
+    Rig g; g.engaged(); g.drive(0.5f, 0, 1000);
+    g.r.silent = true; g.r.cmds.clear();
+    g.drive(0.5f, 0, 7000);
+    CHECK(g.t.link() == Link::DOWN);
+    CHECK_EQ(g.r.count_cmd(176, HOLD), 4);                          // about 1.5, 2.5, 3.5 and 4.5 s after the last frame
+    CHECK_EQ(g.r.count_cmd(176), 4); CHECK_EQ(g.r.count_cmd(400), 0);
+    const size_t n = g.r.sps.size(); g.drive(0.5f, 0, 2000); CHECK_EQ(g.r.sps.size(), n);
+    // while the passenger drives (we were not driving), a stale link sends no HOLD
+    Rig h; h.r.mode = MANUAL; h.r.armed = true; h.up(); h.r.cmds.clear(); h.r.silent = true; h.run(7000);
+    CHECK_EQ(h.r.count_cmd(176), 0); CHECK(h.r.sps.empty());
+}
+
+// 5. Whatever happens, only heartbeats, COMMAND_LONG and velocity setpoints leave: never an RC override or a
+//    manual-control message, which would imitate the passenger's own input.
+TEST(pinned_no_message_imitates_the_passengers_input) {
+    Rig g; g.engaged(); g.drive(0.5f, 0.2f, 1000); g.run(500); g.drive(0.5f, 0, 500);
+    g.r.rc[2] = 1800; g.drive(0.5f, 0, 500); g.r.rc[2] = 1500; g.run(1200);
+    g.t.release(g.now); g.t.engage(g.now); g.run(1300); g.drive(0.5f, 0, 500);
+    g.r.silent = true; g.run(3000); g.r.silent = false; g.run(3000);
+    g.t.set_mode(MANUAL, g.now); g.run(300); g.t.disarm(g.now); g.run(300); g.t.estop(g.now); g.run(3000);
+    CHECK_EQ(g.r.foreign_ids, 0);
+}
+
+// 6. After an e-stop the whole way back is open to requests alone: release, arm, engage. No person takes part.
+TEST(pinned_requests_alone_lead_from_an_estop_back_to_driving) {
+    Rig g; g.engaged(); g.drive(0.5f, 0, 500);
+    g.t.estop(g.now); g.run(1500);
+    g.r.cmds.clear(); g.run(3000);
+    CHECK(g.t.drive() == Drive::ESTOP); CHECK_EQ(g.r.count_cmd(400), 0); CHECK_EQ(g.r.count_cmd(176), 0);   // nothing by itself
+    CHECK(g.t.release(g.now) == Refuse::OK);
+    g.run(3000); CHECK(!g.r.armed); CHECK_EQ(g.r.count_cmd(400), 0); CHECK_EQ(g.r.count_cmd(176), 0);       // nor after the release
+    CHECK(g.t.arm(g.now) == Refuse::OK); g.run(1200); CHECK(g.r.armed);
+    CHECK(g.t.engage(g.now) == Refuse::OK); g.run(1300); g.drive(0.5f, 0, 1000);
+    CHECK(g.t.drive() == Drive::ACTIVE); CHECK_NEAR(g.r.sps.back().vx, 0.5, 1e-5);
+}
+
+// 7. The latch is in this object only: a restarted connector starts in IDLE and will arm.
+TEST(pinned_the_estop_latch_does_not_survive_a_restart) {
+    Rig g; g.engaged(); g.t.estop(g.now); g.run(1500);
+    CHECK(g.t.arm(g.now) == Refuse::ESTOP);
+    Rig h; h.r.mode = g.r.mode; h.r.armed = g.r.armed; h.up();      // the same autopilot, a new connector
+    CHECK(h.t.drive() == Drive::IDLE); CHECK(h.t.arm(h.now) == Refuse::OK);
+}
+
+// 8. AckermannCmd: `wheelbase` is only the scale from steer to yaw rate; at v = 0 no steer turns the chair.
+TEST(pinned_ackermann_wheelbase_is_a_scale_and_cannot_turn_in_place) {
+    auto yaw = [](float v, float steer, float wb) {
+        Rig g; g.engaged(); g.r.sps.clear();
+        for (int i = 0; i < 40; ++i) { g.t.set_cmd_ackermann(v, steer, wb, ++g.seq, g.now); g.run(50); }
+        return double(-g.r.sps.back().yaw_rate);
+    };
+    CHECK_NEAR(yaw(0.5f, 0.3f, 0.6f), 2 * yaw(0.5f, 0.3f, 1.2f), 1e-5);
+    CHECK_NEAR(yaw(0.0f, 1.0f, 0.6f), 0, 1e-9);
+    CHECK_NEAR(yaw(0.8f, 1.2f, 0.6f), 1.0, 1e-5);                   // clamped to omega_max
+}
+
+// 9. The number a reader of MavReply sees; system.mavlink's MavRefuse names only 0 to 10.
+TEST(pinned_stale_data_is_refusal_eleven) { CHECK_EQ(int(Refuse::STALE_DATA), 11); }
 
 CHECK_MAIN()

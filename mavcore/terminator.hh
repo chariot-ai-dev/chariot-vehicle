@@ -1,6 +1,6 @@
 // terminator.hh: the MAVLink connector's logic (no Theia, no I/O, time injected): the link state
 // machine, the stream requests, the vehicle state, the command path to ArduRover GUIDED, arm / mode
-// requests with their acknowledgements, and the failsafe rules of docs/WC-DESIGN.md section 3.
+// requests with their acknowledgements, and the failsafe rules (README.md, "Rules").
 // The Theia node MavCtrl and the SITL test drive the same class.
 //
 // Time: every entry takes `now_ms` (any monotonic clock). The class keeps its own non-decreasing copy,
