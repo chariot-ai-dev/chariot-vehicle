@@ -19,7 +19,7 @@ Then, in this repository, with `ARDUPILOT`, `RUN` (a directory for the run) and 
 
 | # | Suite | Command | Steps |
 |---|---|---|---|
-| 1 | the connector library | `SITL_TEST=$SITL_TEST test/sitl/run_sitl.sh --keep` | 40 |
+| 1 | the connector library | `SITL_TEST=$SITL_TEST test/sitl/run_sitl.sh --keep` | 41 |
 | 2 | the same, the chair's sensor set (no compass) | `SITL_TEST=$SITL_TEST test/sitl/run_sitl.sh --nocompass --keep` | 11 |
 | 3 | mavcli, every subcommand | `MAVCLI=$MAVCLI SITL_TEST=$PWD/test/cli/mavcli_sitl.py test/sitl/run_sitl.sh --keep` | 23 |
 | 4 | mavcli session | `MAVCLI=$MAVCLI SITL_TEST=$PWD/test/cli/session_sitl.py test/sitl/run_sitl.sh --keep` | 18 |

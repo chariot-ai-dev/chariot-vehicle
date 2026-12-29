@@ -76,12 +76,12 @@ constexpr int kLevel = MAVCLI_LEVEL;
 const std::map<std::string, int> kNeeds = {   // the level of every command; what is not here is unknown
     {"wait-heartbeat", 0}, {"param-get", 0}, {"monitor", 0}, {"session", 0}, {"status", 0}, {"quit", 0},
     {"param-set", 1}, {"mode", 1}, {"arm", 1}, {"disarm", 1}, {"estop", 1}, {"interval", 1}, {"rc-override", 2}, {"rc", 2}};
-const char* const kBuild[] = {"mavcli", "mavcli_service", "mavcli_bench"};
 // empty: this build may do it
 std::string refused(const std::string& cmd, bool force, bool request) {
     const auto it = kNeeds.find(cmd);
     const int need = std::max({it == kNeeds.end() ? 0 : it->second, force ? 2 : 0, request ? 1 : 0});
-    return need <= kLevel ? std::string() : std::string("not in this build: needs ") + kBuild[need];
+    if (need <= kLevel) return {};
+    return std::string("not in this build: needs ") + (need >= 2 ? "mavcli_bench" : "mavcli_service");
 }
 
 // ---- time, CPU, JSON ------------------------------------------------------------------------------------------

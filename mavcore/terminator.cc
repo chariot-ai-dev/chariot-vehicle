@@ -542,7 +542,13 @@ void Terminator::handle(const mav::Frame& f) {
         vs_.hb_ms = vs_.rx_ms = rx_now_; ++vs_.hb_count; vs_.have_hb = true;
         if (mode_changed) emit(Ev::MODE, vs_.mode, 0, mode_name(vs_.mode));
         if (armed_changed) emit(armed ? Ev::ARMED : Ev::DISARMED);
-        if (link_ == Link::DOWN || link_ == Link::STALE) set_link(Link::SYNC);
+        // The link is back when a heartbeat is fresh by its own time. After a pause the queue holds old ones: what they
+        // say counts, but each would open the link for a moment, until the next look at the clock. Half the limit, so
+        // that one just inside it does not do the same.
+        if (link_ == Link::DOWN || link_ == Link::STALE) {
+            if (std::max(now_, ch_->now()) - rx_now_ <= cfg_.stale_ms / 2) set_link(Link::SYNC);
+            else if (link_ == Link::DOWN) vs_.vsysid = vs_.vcompid = 0;      // still down: telemetry does not count yet
+        }
         // rule 4, on receipt: a later heartbeat, even of the same batch, does not undo a takeover
         if (driving(drive_)) {
             const bool guided = vs_.mode == GUIDED;

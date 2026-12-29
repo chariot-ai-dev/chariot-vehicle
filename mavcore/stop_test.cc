@@ -343,6 +343,39 @@ TEST(a_pause_counts_although_commands_seem_to_flow) {
     b.tick(); CHECK(b.t.drive() == Drive::IDLE); CHECK_EQ(b.moving(), 0);
 }
 
+TEST(one_pause_is_one_break_of_the_link) {
+    // the control thread stands still while driving; the reader goes on, a chunk every 50 ms, each with its time
+    for (uint64_t pause : {uint64_t(1900), uint64_t(2500), uint64_t(3700), uint64_t(4990), uint64_t(5300), uint64_t(8000)}) for (uint64_t phase = 0; phase < 1000; phase += 150) {
+        Bench b; b.active(); b.evs.clear(); b.got.clear(); bool early = false;
+        b.on_event = [&](const Event& e) { if (e.kind != Ev::LINK_UP && b.t.link() != Link::UP) early |= b.t.engage(b.now) == Refuse::OK || b.t.arm(b.now) == Refuse::OK; };
+        auto chunk = [&](uint64_t s) { b.at(s); if ((s + phase) / 50 * 50 % 1000 == 0) b.hb(GUIDED, true); b.rc(); b.ekf(); b.att(); b.pos(); };
+        const uint64_t end = 1050 + pause;
+        b.batching = true; for (uint64_t s = 1100; s < end; s += 50) { chunk(s); b.deposit(); } b.batching = false;
+        b.at(end); b.tick();
+        CHECK(b.t.drive() == Drive::IDLE); CHECK_EQ(b.moving(), 0); CHECK(b.t.health(b.now).stops == 2u); CHECK(b.t.link() != Link::UP);
+        for (uint64_t s = end / 50 * 50 + 50; s < end + 2500; s += 10) { if (s % 50 == 0) chunk(s); else b.at(s); b.tick(); }
+        CHECK_EQ(b.count(Ev::LINK_STALE), 1); CHECK_EQ(b.count(Ev::LINK_SYNC), 1); CHECK_EQ(b.count(Ev::LINK_UP), 1); CHECK(b.count(Ev::LINK_DOWN) <= 1);
+        CHECK(b.t.link() == Link::UP); CHECK(!early); CHECK_EQ(b.t.health(b.now).stops, 2u); CHECK(b.cmds(176, float(HOLD)) >= 2);
+    }
+}
+
+TEST(an_old_heartbeat_does_not_open_the_link) {
+    for (bool down : {false, true}) {
+        Bench b; b.up(); const uint64_t t = down ? 7000 : 3000; b.at(t); b.tick(); CHECK(b.t.link() == (down ? Link::DOWN : Link::STALE)); b.evs.clear();
+        b.batching = true; b.at(t - 1000); b.good(HOLD); b.att(uint32_t(t - 1000)); b.deposit(); b.batching = false; b.at(t); b.tick();
+        CHECK_EQ(b.count(Ev::LINK_SYNC), 0); CHECK(b.t.engage(b.now) == Refuse::LINK);
+        if (down) { CHECK(!b.t.state().have_rc); CHECK(!b.t.state().have_ekf); }               // what came while DOWN does not count
+        b.at(t + 10); b.hb(HOLD, true); b.tick(); CHECK_EQ(b.count(Ev::LINK_SYNC), 1); CHECK(b.t.link() == Link::SYNC);
+    }
+    // old by the clock of now, not by that of the last thing handled: nothing had moved our time since 7000
+    Bench e; e.up(); e.at(7000); e.tick(); e.evs.clear();
+    e.batching = true; e.at(8000); e.hb(HOLD, true); e.deposit(); e.batching = false; e.at(12000); e.tick();
+    CHECK_EQ(e.count(Ev::LINK_SYNC), 0); CHECK_EQ(e.count(Ev::LINK_STALE), 0); CHECK(e.t.link() == Link::DOWN);
+    // but what it says counts: a passenger who has taken over
+    Bench c; c.active(); c.at(1060); c.t.disengage(c.now); c.batching = true; c.at(1100); c.hb(MANUAL, true); c.deposit(); c.batching = false;
+    c.at(4000); c.tick(); CHECK_EQ(c.t.health(c.now).stops, 0u);
+}
+
 TEST(data_carries_the_time_it_was_read) {
     Bench b; b.active();
     // the reader thread goes on while the control thread stands: 1060 ms old reports are not fresh ones

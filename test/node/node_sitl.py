@@ -467,11 +467,13 @@ def run(rig: Rig, rep: Report, a, t_sub: float, T0: float) -> int:
     rep.add("MavState fields plausible", ok,
             "mode=%d %s armed=%s sys_status=%d ekf_flags=0x%x pos_ok=%s vel_var=%.3f pos_var=%.3f | "
             "battery %.2f V %.2f A %d%% | gps fix=%d sats=%d hdop=%.2f lat=%.6f lon=%.6f alt=%.1f | "
-            "rpy=%.3f/%.3f/%.3f boot_ms=%d | rc_channels=%d rc1=%d rc3=%d servo1=%d servo3=%d neutral=%s" % (
+            "rpy=%.3f/%.3f/%.3f boot_ms=%d | rc_channels=%d rc1=%d rc3=%d servo1=%d servo3=%d neutral=%s | "
+            "samples=0x%x ages ms: heartbeat=%d attitude=%d position=%d gps=%d ekf=%d sys=%d (each < 2500)" % (
                 s.mode, s.mode_name, s.armed, s.system_status, s.ekf_flags, s.ekf_position_ok, s.ekf_vel_var,
                 s.ekf_pos_var, s.battery_v, s.battery_a, s.battery_pct, s.gps_fix, s.gps_sats, s.gps_hdop,
                 s.lat, s.lon, s.alt, s.roll, s.pitch, s.yaw, s.boot_ms, s.rc_channels, s.rc[0], s.rc[2],
-                s.servo[0], s.servo[2], s.sticks_neutral) if s else "no MavState")
+                s.servo[0], s.servo[2], s.sticks_neutral, s.samples, s.heartbeat_age_ms,
+                s.attitude_age_ms, s.position_age_ms, s.gps_age_ms, s.ekf_age_ms, s.sys_age_ms) if s else "no MavState")
 
     # ---- 6. SET_MODE HOLD --------------------------------------------------------------------------
     r = rig.request("SET_MODE", mode=7)

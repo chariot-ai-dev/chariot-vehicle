@@ -216,9 +216,13 @@ int main(int argc, char** argv) {
     const float v_5s = g.watched_speed();
     step("rule 3a: Linux silent: ArduRover keeps the target < 3 s, then stops", v_before > 0.7f && v_2s > 0.5f && std::fabs(v_5s) < 0.15f,
          fmt("speed before %.2f, after 2 s %.2f, after 5 s %.2f (mode %s)", v_before, v_2s, v_5s, mode_name(vs.mode)));
+    const int stale0 = g.count(Ev::LINK_STALE), sync0 = g.count(Ev::LINK_SYNC), up0 = g.count(Ev::LINK_UP);
     g.run(300);                                           // it wakes up: the pause itself ends the drive
     step("rule 3a: the woken connector does not resume", g.t.drive() != Drive::ACTIVE, to_string(g.t.drive()));
-    g.until([&] { return vs.mode == HOLD; }, 3000);
+    g.until([&] { return vs.mode == HOLD && g.t.link() == Link::UP; }, 5000);
+    step("rule 3a: one pause is one break of the link", g.t.link() == Link::UP && g.count(Ev::LINK_STALE) == stale0 + 1 &&
+         g.count(Ev::LINK_SYNC) == sync0 + 1 && g.count(Ev::LINK_UP) == up0 + 1,
+         fmt("stale %d sync %d up %d", g.count(Ev::LINK_STALE) - stale0, g.count(Ev::LINK_SYNC) - sync0, g.count(Ev::LINK_UP) - up0));
 
     // 6. rule 4: a ground station changes the mode
     if (!gcs_ep.empty()) {
@@ -250,10 +254,11 @@ int main(int argc, char** argv) {
     if (sitl_pid > 0) {
         step("re-engage", g.until([&] { return vs.armed; }, 100) && g.engage());
         g.drive(0.8f, 0, 3000);
+        const int before = g.count(Ev::LINK_STALE);
         kill(sitl_pid, SIGSTOP);
         g.drive(0.8f, 0, 2500);
         step("rule 2: autopilot silent 2.5 s -> STALE, driving stopped, ego invalid",
-             g.t.link() == Link::STALE && g.t.drive() == Drive::IDLE && !g.t.ego(now_ms()).valid && g.count(Ev::LINK_STALE) == 1,
+             g.t.link() == Link::STALE && g.t.drive() == Drive::IDLE && !g.t.ego(now_ms()).valid && g.count(Ev::LINK_STALE) == before + 1,
              fmt("link %s drive %s", to_string(g.t.link()), to_string(g.t.drive())));
         kill(sitl_pid, SIGCONT);
         const uint64_t sp0 = g.t.health(now_ms()).setpoints;
