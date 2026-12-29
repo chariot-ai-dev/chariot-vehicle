@@ -5,7 +5,7 @@ watched on the second link (monitor) at the same time; the CLI's CPU while strea
 Exit code = the number of failed checks."""
 import json, os, subprocess, sys, time
 
-CLI = os.environ.get("MAVCLI", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "out", "mavcli"))
+CLI = os.environ.get("MAVCLI") or sys.exit("MAVCLI: the bench build of the command line (//cli:mavcli_bench); these checks stream RC overrides")
 
 
 def run(*args, timeout=10.0, ep=None):

@@ -1,0 +1,54 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_test")
+
+COPTS = [
+    "-std=c++17",
+    "-Wall",
+    "-Wextra",
+]
+
+DEPS = [
+    "//mavcore",
+    "@pero_theia//third_party:nlohmann_json",
+]
+
+# The command line that may go into a vehicle image. It cannot send an RC override.
+cc_binary(
+    name = "mavcli",
+    srcs = ["mavcli.cc"],
+    copts = COPTS,
+    linkopts = ["-static"],
+    visibility = ["//visibility:public"],
+    deps = DEPS,
+)
+
+# BENCH AND SIMULATOR ONLY: with `rc-override` and the session command `rc`, which imitate the passenger's own
+# input (RC_CHANNELS_OVERRIDE). testonly and private, so that no image or other product target can depend on it.
+cc_binary(
+    name = "mavcli_bench",
+    testonly = True,
+    srcs = ["mavcli.cc"],
+    copts = COPTS,
+    linkopts = ["-static"],
+    local_defines = ["MAVCLI_BENCH_RC_OVERRIDE"],
+    visibility = ["//visibility:private"],
+    deps = DEPS,
+)
+
+# Both binaries against a scripted autopilot on a TCP port of this host: mavcli sends no override, mavcli_bench does.
+cc_test(
+    name = "rc_override_test",
+    srcs = [
+        "rc_override_test.cc",
+        "//:test/check.hh",
+    ],
+    args = [
+        "$(rootpath :mavcli)",
+        "$(rootpath :mavcli_bench)",
+    ],
+    copts = COPTS,
+    data = [
+        ":mavcli",
+        ":mavcli_bench",
+    ],
+    deps = ["//mavproto"],
+)

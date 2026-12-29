@@ -1,6 +1,17 @@
 # mavcli: MAVLink from the command line, without Python (mavcore)
 
-One static binary (`cli/build_aarch64.sh` -> `cli/out/mavcli-aarch64`), one thread sleeping in poll(): no Python, no
+Two builds of one source:
+
+| Target | RC override |
+|---|---|
+| `//cli:mavcli` | none: `rc-override` and the session command `rc` are refused, the code is not in the binary. The build for a vehicle image |
+| `//cli:mavcli_bench` | yes. An override imitates the passenger's own input, so this target is for the bench and the simulator only: `testonly` and private, no product target can depend on it |
+
+`//cli:rc_override_test` runs both against a scripted autopilot. For the board: a static aarch64 build with the target
+toolchain, or by hand `aarch64-linux-gnu-g++ -O2 -std=c++17 -static -s -I. -I<nlohmann/json include> cli/mavcli.cc mavcore/transport.cc`
+(`-DMAVCLI_BENCH_RC_OVERRIDE` for the bench).
+
+One static binary, one thread sleeping in poll(): no Python, no
 busy loop. Every call prints JSON lines on stdout and ends with ONE result line:
 `{"cmd": .., "ok": true|false, <fields>, "target": 1, "tx": .., "rx": .., "elapsed_s": .., "cpu_ms": .., "cpu_pct": ..}`.
 Exit code: 0 ok, 1 failed / refused / timed out, 2 usage or endpoint error.
@@ -15,7 +26,7 @@ mavcli SUBCOMMAND [args] [--endpoint serial:/dev/ttyRPMSG0] [--sysid 255] [--com
   arm [--force] | disarm [--force]  -> ack, armed, reason (refusals: the STATUSTEXT, e.g. "Arm: Throttle (RC3) is not
                                        neutral"), statustext[]
   estop                             -> force-disarm + HOLD every 0.5 s until a heartbeat shows both (as the connector)
-  rc-override CH=VAL,.. --for S [--rate 20] [--msgs A,B --max-rate HZ]
+  rc-override CH=VAL,.. --for S [--rate 20] [--msgs A,B --max-rate HZ]     (mavcli_bench only)
                                     -> sent, rate_hz, stream_cpu_pct, rc_channels_seen, rc_channels_matching, released;
                                        channels 1-18, 800-2200 us; afterwards the channels are released (3 frames);
                                        --msgs: those messages printed DURING the stream (the same link: the RPMsg tty
@@ -36,21 +47,19 @@ at the end `{"session": false, "tx", "rx", "rc_sent", "counts", "cpu_ms", "elaps
 {"id":2,"cmd":"param-set","name":"CRUISE_SPEED","value":1.5} -> old, new, type
 {"id":3,"cmd":"mode","mode":"GUIDED"}                     -> ack, mode, armed (confirmed by the heartbeat)
 {"id":4,"cmd":"arm"} / {"id":5,"cmd":"disarm","force":true} -> ack, armed, reason ("Arm: Throttle (RC3) is not neutral")
-{"id":6,"cmd":"rc","ch":{"1":1500,"3":1900},"rate":20}    -> streams until the next rc command (applied at once)
+{"id":6,"cmd":"rc","ch":{"1":1500,"3":1900},"rate":20}    -> (6 to 8: mavcli_bench only) streams until the next rc command
 {"id":7,"cmd":"rc","ch":null}                              -> stop sending (radio silent); sent
-{"id":8,"cmd":"rc","ch":{"1":0,...},"release":true}        -> the release frames for those channels, then stop
+{"id":8,"cmd":"rc","ch":{"1":1500,...},"release":true}     -> the release frames for those channels, then stop
 {"id":9,"cmd":"interval","msg":"SERVO_OUTPUT_RAW","hz":4} -> ask the autopilot to stream it
 {"id":10,"cmd":"estop"}  {"id":11,"cmd":"status"}  {"cmd":"quit"}
 ```
 Queued commands run one at a time in order (each with an optional "timeout" in s); rc, status and quit act at
 once, so an override stream keeps running while arm / mode / param commands execute. Closing stdin = quit after
-the queue. Tested: `SITL_TEST=$PWD/test/cli/session_sitl.py INSTANCE=3 test/sitl/run_sitl.sh` (18 checks, also
-the aarch64 binary under qemu).
+the queue. Test: `test/cli/session_sitl.py` ([test/README.md](../test/README.md)).
 
 Endpoints: `serial:DEV[:baud]` (the board: /dev/ttyRPMSG0), `tcp:IP:port`, `udp:port`, `udpout:IP:port` (numeric
 IPs: a static binary resolves no host names). `--sysid 255` is ArduPilot's GCS id default (MAV_GCS_SYSID, formerly
 SYSID_MYGCS): RC overrides are only taken from it. The link is exclusive on the RPMsg tty: do not run mavcli while the
-WC connector (MavLink node) holds /dev/ttyRPMSG0.
+connector (the MavLink node) holds /dev/ttyRPMSG0.
 
-Tested: `SITL_TEST=$PWD/test/cli/mavcli_sitl.py INSTANCE=3 test/sitl/run_sitl.sh` (ArduRover SITL, 23 checks, also
-the aarch64 binary under qemu-aarch64-static). CPU on an x86 host: 0.12 % of a core while streaming overrides at 20 Hz.
+Test: `test/cli/mavcli_sitl.py` ([test/README.md](../test/README.md)).

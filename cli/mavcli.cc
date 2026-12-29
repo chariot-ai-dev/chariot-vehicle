@@ -10,16 +10,17 @@
 //   param-set NAME VALUE                 set (in the parameter's own type), confirmed by the echo
 //   mode NAME|NUMBER                     ArduRover modes (MANUAL, HOLD, GUIDED, AUTO, ...): ACK + heartbeat
 //   arm [--force] / disarm [--force]     ACK + heartbeat; a refusal with its reason (STATUSTEXT / ACK)
-//   rc-override CH=VAL,... --for S [--rate HZ] [--msgs A,B --max-rate HZ]   stream RC_CHANNELS_OVERRIDE, then
-//                                        release the channels; checked against RC_CHANNELS when the autopilot
-//                                        streams it; --msgs: those messages printed DURING the stream (one link:
-//                                        the RPMsg tty cannot be shared by two processes)
+//   rc-override CH=VAL,... --for S [--rate HZ] [--msgs A,B --max-rate HZ]   BENCH BUILD ONLY (MAVCLI_BENCH_RC_OVERRIDE,
+//                                        target //cli:mavcli_bench): stream RC_CHANNELS_OVERRIDE, which imitates
+//                                        the passenger's own input, then release the channels; checked against
+//                                        RC_CHANNELS when the autopilot streams it; --msgs: those messages printed
+//                                        DURING the stream (one link: the RPMsg tty cannot be shared by two processes)
 //   estop                                force-disarm + HOLD, repeated until a heartbeat shows both
 //   session [--msgs A,B,..] [--max-rate HZ]   ONE process, one link, for scripts: commands as JSON lines on stdin,
 //                                        results (with the command's "id") and messages as JSON lines on stdout:
 //     {"id":1,"cmd":"param-get","name":"CRUISE_SPEED"}      {"id":2,"cmd":"param-set","name":..,"value":1.5}
 //     {"id":3,"cmd":"mode","mode":"GUIDED"}                 {"id":4,"cmd":"arm"} / "disarm" (+ "force":true)
-//     {"id":5,"cmd":"rc","ch":{"1":1500,"3":1900},"rate":20}   stream until the next rc command (applied at once)
+//     {"id":5,"cmd":"rc","ch":{"1":1500,"3":1900},"rate":20}   BENCH BUILD ONLY: stream until the next rc command
 //     {"id":6,"cmd":"rc","ch":null}  stop sending (radio silent)   {"cmd":"rc","ch":{..},"release":true} sends
 //                                        the release frames for those channels and stops
 //     {"id":7,"cmd":"estop"}  {"id":8,"cmd":"status"}  {"cmd":"quit"}   optional "timeout" (s) per command
@@ -297,6 +298,10 @@ struct Printer {
     }
 };
 
+#ifndef MAVCLI_BENCH_RC_OVERRIDE
+const char* const kNoOverride = "no RC override in this build (bench tool: //cli:mavcli_bench)";
+#endif
+
 // ---- session: commands on stdin, results + messages on stdout, one link ------------------------------------------
 int session(const Opts& o, Link& L) {
     using json = nlohmann::json;
@@ -308,8 +313,10 @@ int session(const Opts& o, Link& L) {
     struct Op { json c; std::string cmd; double deadline = 0, next_tx = 0, wait_until = 0; int phase = 0, ack = -1; size_t texts0 = 0;
                 std::optional<mav::ParamValue> pv; float want = 0; int mode = -1; };
     std::optional<Op> op;
-    // the RC stream
-    uint16_t ch[19] = {}; bool set[19] = {}; bool rc_on = false; double rc_period = 0.05, rc_next = 0; uint64_t rc_sent = 0;
+    // the RC stream (bench build only: nothing else sets rc_on)
+    bool rc_on = false; double rc_next = 0; uint64_t rc_sent = 0;
+#ifdef MAVCLI_BENCH_RC_OVERRIDE
+    uint16_t ch[19] = {}; bool set[19] = {}; double rc_period = 0.05;
     auto rc_frame = [&](bool release) {
         mav::RcChannelsOverride m; m.target_system = uint8_t(L.target); m.target_component = L.tcomp;
         uint16_t* f[19] = {nullptr, &m.chan1_raw, &m.chan2_raw, &m.chan3_raw, &m.chan4_raw, &m.chan5_raw, &m.chan6_raw, &m.chan7_raw, &m.chan8_raw,
@@ -318,6 +325,7 @@ int session(const Opts& o, Link& L) {
         for (int c = 1; c <= 18; ++c) *f[c] = set[c] ? (release ? (c <= 8 ? 0 : 65534) : ch[c]) : (c <= 8 ? 65535 : 0);
         return m;
     };
+#endif
     auto result = [&](const json& c, bool ok, json fields) {
         json r = {{"id", c.value("id", json(nullptr))}, {"cmd", c.value("cmd", "")}, {"ok", ok}};
         for (auto it = fields.begin(); it != fields.end(); ++it) r[it.key()] = it.value();
@@ -332,6 +340,10 @@ int session(const Opts& o, Link& L) {
         const std::string cmd = c.value("cmd", "");
         if (cmd == "quit") { quit = true; result(c, true, json::object()); return true; }
         if (cmd == "status") { result(c, bool(L.hb), hbj()); return true; }
+#ifndef MAVCLI_BENCH_RC_OVERRIDE
+        if (cmd == "rc") { result(c, false, {{"error", kNoOverride}}); return true; }
+        return false;
+#else
         if (cmd != "rc") return false;
         if (!c.contains("ch") || c["ch"].is_null()) { rc_on = false; result(c, true, {{"streaming", false}, {"sent", rc_sent}}); return true; }
         uint16_t nch[19] = {}; bool nset[19] = {};
@@ -350,6 +362,7 @@ int session(const Opts& o, Link& L) {
         rc_period = 1.0 / rate; rc_on = true; rc_next = now_s();
         result(c, true, {{"streaming", true}, {"rate_hz", rate}});
         return true;
+#endif
     };
     auto send_cmd = [&](uint16_t cmd, float p1, float p2) {
         mav::CommandLong m; m.target_system = uint8_t(L.target); m.target_component = L.tcomp; m.command = cmd; m.param1 = p1; m.param2 = p2; L.send(m);
@@ -442,7 +455,9 @@ int session(const Opts& o, Link& L) {
     while (!quit) {
         const double t = now_s();
         L.own_heartbeat(t);
+#ifdef MAVCLI_BENCH_RC_OVERRIDE
         if (rc_on && t >= rc_next) { L.send(rc_frame(false)); ++rc_sent; rc_next += rc_period; if (rc_next < t) rc_next = t + rc_period; }
+#endif
         op_tick(t);
         if (!op && !queue.empty()) { json c = queue.front(); queue.pop_front(); start(c); op_tick(now_s()); }
         if (!stdin_open && !op && queue.empty()) break;
@@ -486,7 +501,10 @@ void usage() {
     std::fprintf(stderr,
         "mavcli SUBCOMMAND [args] [--endpoint serial:/dev/ttyRPMSG0] [--sysid 255] [--compid 190] [--target SYS] [--timeout S]\n"
         "  wait-heartbeat | param-get NAME | param-set NAME VALUE | mode NAME | arm [--force] | disarm [--force] | estop\n"
-        "  rc-override CH=VAL,... --for S [--rate HZ] | monitor --for S [--msgs A,B] [--max-rate HZ] [--request HZ]\n"
+#ifdef MAVCLI_BENCH_RC_OVERRIDE
+        "  rc-override CH=VAL,... --for S [--rate HZ]   (bench build)\n"
+#endif
+        "  monitor --for S [--msgs A,B] [--max-rate HZ] [--request HZ]\n"
         "  session [--msgs A,B] [--max-rate HZ]   (JSON commands on stdin; see the source header / cli/README.md)\n");
 }
 
@@ -517,6 +535,12 @@ int main(int argc, char** argv) {
         else o.pos.push_back(a);
     }
     if (o.cmd.empty() || o.sysid < 1 || o.sysid > 255) { usage(); return 2; }
+#ifndef MAVCLI_BENCH_RC_OVERRIDE
+    if (o.cmd == "rc-override") {                        // refused before the link is opened
+        std::printf("{\"cmd\": \"rc-override\", \"ok\": false, \"error\": %s}\n", jstr(kNoOverride).c_str());
+        return 2;
+    }
+#endif
     Link L; L.sysid = uint8_t(o.sysid); L.compid = uint8_t(o.compid); L.target = o.target;
     std::string err;
     if (!L.tr.open(o.endpoint, &err)) { std::printf("{\"cmd\": %s, \"ok\": false, \"error\": %s}\n", jstr(o.cmd).c_str(), jstr("endpoint: " + err).c_str()); return 2; }
@@ -595,6 +619,7 @@ int main(int argc, char** argv) {
         }
         return finish(o, L, done(), "\"rounds\": " + std::to_string(sent) + ", " + hb_fields(L) + ", \"statustext\": " + texts(L));
     }
+#ifdef MAVCLI_BENCH_RC_OVERRIDE
     if (o.cmd == "rc-override") {
         if (o.pos.size() != 1 || o.for_s <= 0 || o.rate <= 0 || o.rate > 100) { usage(); return 2; }
         // CH=VAL pairs, channels 1..18
@@ -648,6 +673,7 @@ int main(int argc, char** argv) {
         const bool ok = !closed && sent > 0 && (rc_seen == 0 || rc_match > 0);
         return finish(o, L, ok, std::string(b) + (o.msgs_given ? ", " + show.counts() : std::string()) + (rc_seen == 0 ? ", \"note\": \"no RC_CHANNELS seen: the override is not verified\"" : ""));
     }
+#endif
     if (o.cmd == "monitor") {
         if (o.for_s <= 0) { usage(); return 2; }
         Printer show(o.msgs, o.max_rate, o.quiet);

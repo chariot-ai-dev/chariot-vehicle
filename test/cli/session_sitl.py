@@ -5,7 +5,7 @@ with the reason), centre it, arm, drive (servo outputs move), stop the stream, e
 Exit code = failed checks."""
 import json, os, subprocess, sys, threading, time, queue
 
-CLI = os.environ.get("MAVCLI", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "out", "mavcli"))
+CLI = os.environ.get("MAVCLI") or sys.exit("MAVCLI: the bench build of the command line (//cli:mavcli_bench); these checks stream RC overrides")
 
 
 def main():
