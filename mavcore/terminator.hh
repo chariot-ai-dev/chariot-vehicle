@@ -8,7 +8,14 @@
 // Deadlines come before data: each entry first settles what has expired by its `now_ms`, then takes what it
 // brings. So a late command or report never hides the gap before it, and a tick that comes late is a gap too.
 // Callbacks: events are delivered at the END of the entry that caused them, when the state is
-// consistent; a callback may call back into the class.
+// consistent; a callback may call back into the class. It then only changes the state.
+// Sending: no entry sends by itself. At the end of the outermost entry, after the callbacks, dispatch() is the one
+// writer: before every frame, and before the rest of one that is half out, it reads the clock anew, settles the
+// deadlines and the conditions, and only then builds the next frame. A tick sends everything that is due, any other
+// entry only a stop.
+// Stops: forced disarm, HOLD and disarm are not requests that somebody answers but a state: required, until a
+// heartbeat of the current connection, read after the stop had left, shows the effect. Till then they are sent again,
+// and nothing that would move the vehicle is accepted.
 #pragma once
 #include <cstdint>
 #include <functional>
@@ -17,7 +24,7 @@
 #include <string>
 #include <vector>
 
-#include "mavcore/outbox.hh"
+#include "mavcore/channel.hh"
 #include "mavproto/mav_frame.hh"
 
 namespace mavcore {
@@ -36,7 +43,7 @@ const char* to_string(Link);
 const char* to_string(Drive);
 
 enum class Refuse : uint8_t { OK, LINK, MODE, NOT_ARMED, EKF, FAILSAFE, CMD_NOT_ZERO, STICKS, ESTOP, BUSY,
-                              UNKNOWN_REQUEST, STALE_DATA, CONFIG };
+                              UNKNOWN_REQUEST, STALE_DATA, CONFIG, STOPPING, TOO_SOON };
 const char* to_string(Refuse);
 
 enum class Ev : uint8_t {
@@ -59,6 +66,7 @@ enum class Ev : uint8_t {
     WITHDRAWN,          // an accepted request never left. code = command, value = Refuse (why)
     CONDITION_LOST,     // the EKF lost its position, or a failsafe came, while driving: HOLD. value = Refuse
     CMD_REFUSED,        // code = CmdRefuse, value = how many since the last event of this kind
+    RELEASE_NEEDED,     // the controller has set its parking brake: only a person releases it, and only then an engage works
 };
 const char* to_string(Ev);
 struct Event { Ev kind; uint32_t code = 0; int32_t value = 0; std::string text; };
@@ -80,12 +88,14 @@ struct Config {
     uint32_t hb_stale_ms = 3500;     // frames but no heartbeat (mode / armed unknown): STALE
     uint32_t down_ms = 5000;         // : DOWN
     uint32_t setpoint_period_ms = 50;
-    uint32_t setpoint_ttl_ms = 100;  // a setpoint that has not left by then is dropped (and never outlives its command)
+    uint32_t setpoint_ttl_ms = 100;  // half a setpoint, and the rest has not left by then: it is made invalid
     uint32_t cmd_fresh_ms = 300;     // rule 1: a newest command, or a gap between two ticks, of this age ends the drive
     uint32_t first_cmd_ms = 1000;    // rule 1: engaged, but no command at all for this long: the same
     uint32_t engage_timeout_ms = 3000;
     uint32_t ack_timeout_ms = 500;
-    uint8_t  ack_tries = 3;          // HOLD, disarm and stream requests; arm / GUIDED / MANUAL are sent ONCE
+    uint8_t  ack_tries = 3;          // stream requests; arm / GUIDED / MANUAL are sent ONCE
+    uint32_t stop_slow_ms = 1000;    // a stop without effect: ack_tries times every ack_timeout_ms, then this often, without end
+    uint32_t refused_quiet_ms = 2100;    // after a refused mode request: the controller wants 2 s without one
     uint32_t data_stale_ms = 1500;   // RC and EKF reports older than this are unknown, not "fine"
     float    v_max = 1.0f;           // m/s      (rule 7)
     float    omega_max = 1.0f;       // rad/s
@@ -108,6 +118,10 @@ struct Config {
 std::string config_error(const Config&);
 
 constexpr float kUnknown = std::numeric_limits<float>::quiet_NaN();
+
+// The controller's parking brake, as its status texts tell. A text can get lost, so this is for people to read: no
+// rule here depends on it.
+enum class Brake : uint8_t { UNKNOWN, SET, RELEASED };
 
 // What the autopilot reported last. have_*: a report came on this connection; *_ms: our time of it.
 struct VehicleState {
@@ -143,6 +157,7 @@ struct VehicleState {
     uint8_t rc_count = 0; uint16_t rc[8] = {}; uint8_t rc_rssi = 0;
     bool have_servo = false; uint64_t servo_ms = 0;
     uint16_t servo[4] = {};
+    Brake brake = Brake::UNKNOWN;
 };
 
 // The contract's ego frame: ENU at the drive-axle centre.
@@ -163,14 +178,18 @@ struct Health {
     CmdRefuse last_cmd_refuse = CmdRefuse::OK;
     Ev last_reason = Ev::LINK_DOWN;   // the last transition that stopped or refused driving
     std::string config_error;
+    uint64_t withdrawn = 0;           // frames made invalid, and requests taken back before they had left
+    uint32_t stops = 0;               // required and not shown yet: 1 forced disarm, 2 HOLD, 4 disarm
+    uint32_t stop_tries = 0;          // how often sent (the most of them), on this connection
+    uint64_t stop_age_ms = 0;         // since the oldest was asked for
 };
 
 class Terminator {
 public:
     using SendFn  = std::function<void(const uint8_t*, size_t)>;
     using EventFn = std::function<void(const Event&)>;
-    Terminator(Config cfg, Outbox& out, EventFn ev);
-    Terminator(Config cfg, SendFn send, EventFn ev);     // a channel that takes every frame at once
+    Terminator(Config cfg, Channel& ch, EventFn ev);
+    Terminator(Config cfg, SendFn send, EventFn ev);     // a channel that takes every frame at once; time is the callers'
 
     // now_ms: when the bytes were READ; it may lie before the latest tick, the samples then have that age
     void on_bytes(const uint8_t* data, size_t n, uint64_t now_ms);
@@ -178,6 +197,7 @@ public:
     // more (parser, samples, requests, the drive). ESTOP and YIELDED stay; so does the duty to leave GUIDED.
     void disconnected(uint64_t now_ms);
     void tick(uint64_t now_ms);                     // every 10..20 ms
+    void poll(uint64_t now_ms);                     // only what cannot wait for a tick: a stop, and its rest
 
     // The commands. Order within a feed is by ts_ms, then seq. Not taken: undated, from the future, cmd_fresh_ms
     // old, not newer than the feed's last, not finite, steered beyond steer_max, a path other than 0. The feed whose
@@ -190,7 +210,9 @@ public:
     Refuse disarm(uint64_t now_ms);     // ends driving (zero, HOLD); sent whenever the link is not DOWN
     Refuse engage(uint64_t now_ms);     // IDLE, HOLD, armed, position, sticks: request GUIDED
     void   disengage(uint64_t now_ms);  // zero; HOLD if the mode is ours; IDLE. YIELDED stays
-    void   estop(uint64_t now_ms);      // zero, HOLD, forced disarm, repeated until the heartbeat shows both; latched
+    // Forced disarm, HOLD, zero, repeated until one heartbeat shows both; latched. While it is not confirmed another
+    // call changes nothing; after that it is a new stop.
+    void   estop(uint64_t now_ms);
     Refuse release(uint64_t now_ms);    // YIELDED -> IDLE; ESTOP -> IDLE only once the e-stop is confirmed
     Refuse set_mode(uint32_t mode, uint64_t now_ms);   // HOLD, GUIDED, MANUAL only
 
@@ -203,23 +225,34 @@ public:
     bool sticks_neutral() const { return rc_state() == Refuse::OK; }
     bool rc_fresh() const;
     bool estop_confirmed() const { return estop_confirmed_; }
-    size_t pending_commands() const { return slots_.size(); }
+    size_t pending_commands() const { size_t n = slots_.size(); for (const Stop& x : stops_) n += x.want; return n; }
+    bool stop_waits() const;            // a stop is required that has not left yet
 
 private:
-    // One slot per command key: a new request REPLACES a pending one of the same key (arm / disarm share
-    // 400, all modes share 176), so a superseded request is never sent again and an ACK is never taken
-    // for the wrong request.
+    // One slot per command key for what is asked once (arm, GUIDED, MANUAL) and for the streams: a new request
+    // REPLACES a pending one of the same key, so an ACK is never taken for the wrong one.
     struct Slot {
         uint16_t command; uint32_t key2;      // key2: the message id for SET_MESSAGE_INTERVAL, else 0
-        float p1, p2; uint8_t max_tries, tries; bool sent; uint64_t sent_ms;
-        uint64_t asked_ms;                                              // when it was requested
-        uint32_t from = 0;                                              // HOLD: the mode it is to leave
-        bool ours = false;                                              // HOLD: the end of our own drive
-        uint64_t hb_sent = 0;                                           // heartbeats seen when it left first
-        bool acked = false; uint64_t hb_acked = 0;                      // a stop: accepted, and the heartbeats seen then
-        uint64_t not_before = 0;                                        // the channel did not take it: when to try again
-        uint64_t key() const { return (uint64_t(command) << 32) | key2; }
-        bool stop() const { return (command == 400 && p1 < 0.5f) || (command == 176 && p2 == float(HOLD)); }
+        float p1, p2; uint8_t max_tries; uint64_t id; uint64_t asked_ms;
+        uint8_t tries = 0; bool sent = false; uint64_t sent_ms = 0;     // sent: completely
+        uint64_t hb_sent = 0;                                           // heartbeats seen when it left
+        uint64_t not_before = 0;                                        // the channel refused it: when to try again
+    };
+    // The stops, in the order in which they leave when more than one has not left yet.
+    enum : size_t { kForce, kHold, kDisarm, kStops };
+    struct Stop {
+        bool want = false, strict = false;    // strict: HOLD itself; else any mode that somebody else has chosen since
+        uint32_t from = 0;                    // HOLD: the mode it is to leave
+        uint64_t since = 0, due = 0;
+        bool sent = false; uint64_t sent_ms = 0;                        // it has left completely, last at sent_ms
+        uint32_t tries = 0; uint64_t first_ms = 0;                      // on this connection
+        bool acked = false, shown = false, said = false;                // shown: but not yet together with the others
+    };
+    // What dispatch() writes, or has begun to write.
+    struct Frame {
+        enum What : uint8_t { NONE, STOP, ZERO, HEARTBEAT, REQUEST, SETPOINT } what = NONE;
+        size_t stop = 0; uint64_t id = 0, expires = 0; float v = 0, w = 0; bool spoilt = false;
+        uint8_t buf[mav::kMaxFrame]; size_t n = 0;
     };
     struct Stream { uint32_t id; float hz; uint64_t rx_ms; uint64_t req_ms; bool seen; bool requested; uint8_t asks; };
 
@@ -229,18 +262,31 @@ private:
     void step();
     void check_deadlines();            // what has expired by now_: link, engagement, commands, our own ticks, reports
     void check_requests();             // unsent arm / mode requests whose conditions no longer hold
+    // the one writer
+    void dispatch(bool all);
+    bool next(bool all);               // what leaves now, into out_; false: nothing
+    bool wanted() const;               // out_, half sent: still right?
+    void begun(); void finished(); void refused();
+    template <class M> void build(Frame::What what, const M& m);
+    void build_command(Frame::What what, uint16_t cmd, float p1, float p2, uint8_t confirmation);
+    void build_setpoint(Frame::What what, float v, float omega, uint64_t made_ms);
+    // stops
+    void require(size_t stop);
+    bool stopping() const;
+    bool stop_due() const;
+    bool zero_due() const;
+    void stop_evidence();              // on a heartbeat
+    void release_needed();
+    void late_stops();                 // unanswered ones become an event, once
+    // requests
     void withdraw(const Slot& s, Refuse why, const char* text);   // its event, if it never left; the caller erases it
-    bool unsent(const Slot& s) const { return !s.sent || (s.tries <= 1 && out_->pending(s.key())); }
     bool effect_seen(const Slot& s) const;                        // a heartbeat since it left shows what it asked for
     void handle(const mav::Frame& f);
-    template <class M> bool tx(const M& m, Out kind, uint64_t key, uint64_t expires);
-    bool tx_command(uint16_t cmd, float p1, float p2, uint8_t confirmation, uint64_t key, bool stop, uint64_t expires);
     void request(uint16_t cmd, float p1, float p2, uint8_t tries, uint32_t key2 = 0);
-    void request_hold(bool ours);
+    void require_hold(bool strict = false);
     void purge_drive_requests(Refuse why = Refuse::BUSY, const char* text = "superseded");       // pending arm and GUIDED / MANUAL: gone
-    void pump_commands();
+    void check_answers();              // sent requests: done, unanswered, or to be sent again
     void request_streams(bool all);
-    void send_setpoint(float v, float omega);
     void set_link(Link l);
     void lost();                       // the autopilot we knew is gone: DOWN now
     void forget_vehicle();             // samples and identity; mode and armed stay as last seen
@@ -258,13 +304,13 @@ private:
     void emit(Ev k, uint32_t code = 0, int32_t value = 0, std::string text = {});
     Stream* stream(uint32_t id);
 
-    std::string config_error_; Config cfg_; std::unique_ptr<Outbox> own_out_; Outbox* out_; EventFn ev_;
+    std::string config_error_; Config cfg_; std::unique_ptr<Channel> own_ch_; Channel* ch_; EventFn ev_;
     mav::Parser parser_;
     VehicleState vs_;
     uint64_t now_ = 0;
     uint64_t rx_now_ = 0;                  // when the bytes being parsed were read (<= now_)
     uint64_t last_tick_ms_ = 0; bool ticked_ = false;
-    bool kick_ = false;                    // something must go out now, not at the next tick
+    bool all_ = false;                     // a tick: everything that is due may leave
     int depth_ = 0;                        // entries on the stack (callbacks may call back in)
     std::vector<Event> evq_;
     std::vector<uint8_t> rx_defer_;        // bytes fed from inside a parser callback
@@ -275,7 +321,11 @@ private:
     uint64_t tx_frames_ = 0, setpoints_ = 0, clamped_ = 0, ack_timeouts_ = 0;
     bool hb_sent_ = false, sp_sent_ = false;
     uint64_t last_hb_tx_ = 0, last_sp_tx_ = 0, link_since_ = 0;
-    std::vector<Slot> slots_;
+    std::vector<Slot> slots_; uint64_t slot_ids_ = 0;
+    Stop stops_[kStops];
+    Frame out_; bool out_begun_ = false; uint64_t drive_id_ = 0;              // drive_id_: which drive a setpoint belongs to
+    uint64_t withdrawn_ = 0, hb_not_before_ = 0, quiet_until_ms_ = 0;
+    bool arm_sent_ = false, mode_sent_ = false;      // on this connection: whose ACKs concern us
     std::vector<Stream> streams_;
     bool rc_seen_ = false;             // there was a receiver; it stays needed for as long as this object lives
     // the commands: each feed's last, and the one that drives
@@ -288,14 +338,11 @@ private:
     float cmd_v_ = 0, cmd_w_ = 0;      // clamped target
     float out_v_ = 0, out_w_ = 0;      // slewed output
     // the drive state's timers
-    uint64_t engage_ms_ = 0, active_ms_ = 0, zero_until_ms_ = 0, estop_tx_ms_ = 0, stale_hold_ms_ = 0;
+    uint64_t engage_ms_ = 0, active_ms_ = 0;
     bool guided_seen_ = false;         // a heartbeat showed GUIDED since the engage
     uint64_t undo_guided_until_ms_ = 0;    // an engage ended with GUIDED unanswered: if it still comes, HOLD
-    uint64_t disarm_ms_ = 0; bool disarm_asked_ = false;       // armed is believed only from a later heartbeat
-    uint64_t other_mode_ms_ = 0; bool other_mode_asked_ = false;   // HOLD likewise, after our own MANUAL / GUIDED
-    bool guided_acked_ = false, estop_tx_done_ = false, estop_confirmed_ = false;
-    bool zero_while_stale_ = false;    // the link went stale while we drove: zeros until DOWN, HOLD on return
-    bool hold_on_return_ = false;
+    uint64_t other_mode_ms_ = 0; bool other_mode_asked_ = false;   // HOLD is believed only from a later heartbeat than our own MANUAL / GUIDED
+    bool guided_acked_ = false, estop_confirmed_ = false;
 };
 
 }  // namespace mavcore

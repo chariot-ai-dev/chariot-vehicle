@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -18,32 +19,35 @@
 using namespace mavcore;
 
 // one decoded frame as the autopilot would take it
-struct Got { uint32_t id; uint16_t cmd = 0; float p1 = 0, p2 = 0, vx = 0, w = 0; int sys = 0, comp = 0; uint64_t ms = 0; };
+struct Got { uint32_t id; uint16_t cmd = 0; float p1 = 0, p2 = 0, vx = 0, w = 0; int sys = 0, comp = 0; uint64_t ms = 0; uint32_t date = 0; };
 
 struct Bench {
     int m = -1, sl = -1;
     uint64_t now = 1000;
     // the kernel's side of the channel
     bool blocked = false; int fail = 0;          // EAGAIN / this errno on every write
+    std::function<void()> on_write;              // just before the kernel takes something
+    std::function<void(const Event&)> on_event;  // inside the terminator's callback
     long short_left = -1;                        // take this many bytes in all, then EAGAIN (-1: no limit)
     std::vector<Got> got; mav::Parser rx;        // what arrived at the autopilot, in order
     std::vector<uint8_t> raw;
     std::vector<Event> evs;
-    Connector c;
+    Connector c{[this] { return now; }};
     Terminator t;
     uint8_t seq = 0;
 
-    explicit Bench(Config cfg = {}) : t(cfg, c.out(), [this](const Event& e) { evs.push_back(e); }) {
+    explicit Bench(Config cfg = {}) : t(cfg, c.channel(), [this](const Event& e) { evs.push_back(e); if (on_event) on_event(e); }) {
         reopen();
     }
     ~Bench() { c.transport.close(); if (m >= 0) ::close(m); if (sl >= 0) ::close(sl); }
     void reopen() {
         if (m >= 0) { ::close(m); ::close(sl); }
         char name[128]; CHECK(openpty(&m, &sl, name, nullptr, nullptr) == 0);
-        rx = mav::Parser();                      // the autopilot's port starts clean, too
+        rx = mav::Parser();                      // the autopilot's port starts clean, too (one that does not: Plain in stop_test.cc)
         c.transport.set_io_for_test(nullptr, [this](int, void* b, size_t n) -> long {
             if (fail) { errno = fail; return -1; }
             if (blocked || short_left == 0) { errno = EAGAIN; return -1; }
+            if (on_write) on_write();
             const size_t k = short_left > 0 ? std::min<size_t>(n, size_t(short_left)) : n;
             if (short_left > 0) short_left -= long(k);
             const uint8_t* p = static_cast<const uint8_t*>(b);
@@ -55,7 +59,7 @@ struct Bench {
                     g.cmd = x.command; g.p1 = x.param1; g.p2 = x.param2; g.sys = x.target_system; g.comp = x.target_component;
                 } else if (f.msgid == mav::SetPositionTargetLocalNed::ID) {
                     const auto x = mav::SetPositionTargetLocalNed::unpack(f.payload);
-                    g.vx = x.vx; g.w = x.yaw_rate; g.sys = x.target_system; g.comp = x.target_component;
+                    g.vx = x.vx; g.w = x.yaw_rate; g.date = x.time_boot_ms; g.sys = x.target_system; g.comp = x.target_component;
                 }
                 got.push_back(g);
             });
@@ -72,7 +76,7 @@ struct Bench {
         if (!batching) deliver();
     }
     void deposit() { c.received(c.transport.connection(), now, batch.data(), batch.size()); batch.clear(); }
-    void deliver() { deposit(); c.service(t, now, false); }
+    void deliver() { deposit(); c.service(t, false); }
     void hb(uint32_t mode, bool armed, uint8_t status = 4) {
         mav::Heartbeat h; h.type = 10; h.autopilot = 3; h.custom_mode = mode; h.system_status = status;
         h.base_mode = uint8_t(1 | (armed ? 0x80 : 0)); h.mavlink_version = 3; rxm(h);
@@ -89,7 +93,7 @@ struct Bench {
         mav::CommandAck a; a.command = cmd; a.result = result; a.target_system = sys; a.target_component = comp; rxm(a);
     }
     void good(uint32_t mode, bool armed = true) { hb(mode, armed); rc(); ekf(); }
-    void tick() { c.service(t, now, true); }
+    void tick() { c.service(t, true); }
     void at(uint64_t ms) { now = ms; }
     CmdRefuse cmd(float v, uint32_t s) { return t.set_cmd(TwistCmd{v, 0, now, s}, now); }
     CmdRefuse steer(float v, float angle, uint32_t path = 0) { return t.set_cmd(SteerCmd{v, angle, path, now, 1}, now); }
@@ -98,10 +102,10 @@ struct Bench {
     void up(bool armed = true) { at(1000); hb(HOLD, armed); rc(); ekf(); att(); pos(); tick(); CHECK(t.link() == Link::UP); }
     void engaging() { up(); at(1010); CHECK(t.engage(now) == Refuse::OK); tick(); CHECK(t.drive() == Drive::ENGAGING); }
     void active() {
-        engaging(); at(1020); ack(176); hb(GUIDED, true); tick(); CHECK(t.drive() == Drive::ACTIVE);
-        cmd(0.5f, 1); at(1050);
+        up(); CHECK(t.engage(now) == Refuse::OK); tick(); ack(176); hb(GUIDED, true); tick(); CHECK(t.drive() == Drive::ACTIVE);
+        at(1020); cmd(0.5f, 1); at(1050);                            // the zero of 1000, then every 50 ms
         for (int i = 0; i < 9; ++i) { ack(511); tick(); }           // one after the other
-        CHECK_NEAR(sps().back().vx, 0.05, 1e-5);
+        CHECK_NEAR(check::last(sps()).vx, 0.05, 1e-5);
         got.clear();
     }
     std::vector<Got> sps() const { std::vector<Got> o; for (auto& g : got) if (g.id == mav::SetPositionTargetLocalNed::ID) o.push_back(g); return o; }

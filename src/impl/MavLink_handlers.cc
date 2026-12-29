@@ -65,7 +65,7 @@ void MavLink::do_stop() {
     MavCtrl* emitter = nullptr;
     {
         std::lock_guard<std::mutex> one(hub.term_mu);
-        if (hub.term) hub.link.shutdown(*hub.term, steady_ms, 100);
+        if (hub.term) hub.link.shutdown(*hub.term, 100);
         hub.term = nullptr;
         std::lock_guard<std::mutex> l(hub.mu);
         emitter = hub.emitter; hub.emitter = nullptr;

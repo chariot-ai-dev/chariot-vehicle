@@ -52,7 +52,8 @@ FEEDS = {                                            # name -> (art package, wir
 CMD_WIRE = "system_mavlink_MavDriveCmd"
 REQ_WIRE = "system_mavlink_MavRequestCast"              # req_in: the requests as a feed, answered by a REPLY event
 REFUSE = {0: "OK", 1: "LINK", 2: "MODE", 3: "NOT_ARMED", 4: "EKF", 5: "FAILSAFE", 6: "CMD_NOT_ZERO",
-          7: "STICKS", 8: "ESTOP", 9: "BUSY", 10: "UNKNOWN_REQUEST", 11: "STALE_DATA", 12: "CONFIG"}
+          7: "STICKS", 8: "ESTOP", 9: "BUSY", 10: "UNKNOWN_REQUEST", 11: "STALE_DATA", 12: "CONFIG",
+          13: "STOPPING", 14: "TOO_SOON"}
 EV_REPLY = 21
 
 

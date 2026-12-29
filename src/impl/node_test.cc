@@ -128,13 +128,13 @@ struct Process {
 void Rover::block(uint32_t limit_ms, Process& p) {
     read_on = false;
     auto& tr = MavHub::instance().link.transport;
-    for (const uint64_t end = steady_ms() + limit_ms; tr.queued() == 0 && steady_ms() < end; p.drive(0.5f, 50)) {
+    for (const uint64_t end = steady_ms() + limit_ms; !tr.full() && steady_ms() < end; p.drive(0.5f, 50)) {
         const uint8_t zeros[1024] = {};
         std::lock_guard<std::mutex> l(mu);
         fcntl(sl, F_SETFL, O_NONBLOCK);
         while (::write(sl, zeros, sizeof zeros) > 0) {}
     }
-    CHECK(tr.queued() > 0);
+    CHECK(tr.full());
 }
 
 // The case in a child, with parameters and (if the kernel lets us) a network, so a TIPC name table, of its own.

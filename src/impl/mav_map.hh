@@ -58,6 +58,7 @@ inline MavState state_message(const mavcore::Terminator& t, uint64_t now) {
     m.rc_count = 8; std::copy(vs.rc, vs.rc + 8, m.rc);
     m.servo_count = 4; std::copy(vs.servo, vs.servo + 4, m.servo);
     m.sticks_neutral = vs.have_rc && t.sticks_neutral();
+    m.parking_brake = static_cast<decltype(m.parking_brake)>(static_cast<int>(vs.brake));
     return m;
 }
 
@@ -71,7 +72,7 @@ inline MavHealth health_message(const mavcore::Health& h, const mavcore::Transpo
     m.hb_age_ms = u32(h.hb_age_ms);
     m.rx_frames = h.rx.frames; m.rx_crc_errors = h.rx.crc_errors; m.rx_seq_gaps = h.rx.seq_gaps;
     m.rx_unknown = h.rx.unknown; m.rx_dropped_bytes = h.rx.dropped_bytes + rx_overflow;
-    m.tx_frames = h.tx_frames; m.tx_dropped_frames = tr.drops() + tr.refused(); m.tx_withdrawn = tr.withdrawn();
+    m.tx_frames = h.tx_frames; m.tx_dropped_frames = tr.refused(); m.tx_withdrawn = h.withdrawn;
     m.setpoints = h.setpoints; m.clamped = h.clamped;
     m.ack_timeouts = h.ack_timeouts; m.reopens = reopens;
     m.last_reason = static_cast<uint32_t>(h.last_reason);
@@ -79,6 +80,7 @@ inline MavHealth health_message(const mavcore::Health& h, const mavcore::Transpo
     m.cmds_refused = h.cmds_refused;
     m.last_cmd_refuse = static_cast<decltype(m.last_cmd_refuse)>(static_cast<int>(h.last_cmd_refuse));
     put(m.config_error, h.config_error.c_str());
+    m.stops = h.stops; m.stop_tries = h.stop_tries; m.stop_age_ms = u32(h.stop_age_ms);
     return m;
 }
 

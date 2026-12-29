@@ -219,7 +219,8 @@ TEST(engage_then_commands_flow_as_guided_setpoints) {
     g.drive(0.5f, 0.4f, 2000);
     CHECK(g.t.drive() == Drive::ACTIVE);
     CHECK(g.r.sps.size() >= 35 && g.r.sps.size() <= 42);       // 20 Hz
-    const auto& s = g.r.sps.back();
+    if (g.r.sps.empty()) return;
+    const auto s = check::last(g.r.sps);
     CHECK_NEAR(s.vx, 0.5, 1e-5); CHECK_NEAR(s.yaw_rate, -0.4, 1e-5);
     CHECK_EQ(int(s.coordinate_frame), 8); CHECK_EQ(int(s.type_mask), 0x5C7);
     CHECK_EQ(int(s.target_system), 1); CHECK_EQ(int(s.target_component), 1);
@@ -231,12 +232,12 @@ TEST(engage_then_commands_flow_as_guided_setpoints) {
 TEST(commands_are_clamped_and_keep_their_curvature) {
     Rig g; g.engaged(); g.r.sps.clear();
     g.drive(5.0f, -9.0f, 3000);
-    CHECK_NEAR(g.r.sps.back().vx, 5.0 / 9, 1e-5); CHECK_NEAR(g.r.sps.back().yaw_rate, 1.0, 1e-5);
+    CHECK_NEAR(check::last(g.r.sps).vx, 5.0 / 9, 1e-5); CHECK_NEAR(check::last(g.r.sps).yaw_rate, 1.0, 1e-5);
     for (auto& s : g.r.sps) { CHECK(std::fabs(s.vx) <= 1.0f + 1e-6f); CHECK(std::fabs(s.yaw_rate) <= 1.0f + 1e-6f); }
     CHECK(g.t.health(g.now).clamped > 0);
     CHECK_EQ(g.count(Ev::CLAMPED), 1);                // the episode, not every command
     g.drive(-5.0f, 0, 3000);
-    CHECK_NEAR(g.r.sps.back().vx, -1.0, 1e-5);
+    CHECK_NEAR(check::last(g.r.sps).vx, -1.0, 1e-5);
 }
 
 TEST(rule1_no_command_for_300_ms_is_hold) {
@@ -245,7 +246,7 @@ TEST(rule1_no_command_for_300_ms_is_hold) {
     g.run(250); CHECK(g.t.drive() == Drive::ACTIVE); CHECK_EQ(g.count(Ev::CMD_HOLD), 0);
     g.run(10);                                        // the tick at 300 ms
     CHECK(g.t.drive() == Drive::IDLE); CHECK_EQ(g.count(Ev::CMD_HOLD), 1); CHECK_EQ(g.count(Ev::CMD_STALE), 0);
-    CHECK_EQ(g.r.mode, uint32_t(HOLD)); CHECK_NEAR(g.r.sps.back().vx, 0, 1e-9);
+    CHECK_EQ(g.r.mode, uint32_t(HOLD)); CHECK_NEAR(check::last(g.r.sps).vx, 0, 1e-9);
     for (auto& e : g.evs) if (e.kind == Ev::CMD_HOLD) CHECK_EQ(e.value, 300);
     // a new command does NOT resume: a new engage is needed
     g.run(1500); size_t n1 = g.r.sps.size();
@@ -257,7 +258,7 @@ TEST(rule1_no_command_for_300_ms_is_hold) {
 TEST(rule1_a_shorter_gap_drives_on) {
     Rig g; g.engaged(); g.drive(0.5f, 0, 1000);
     for (int i = 0; i < 5; ++i) { g.run(240); g.drive(0.5f, 0, 50); }      // 290 ms from command to command
-    CHECK(g.t.drive() == Drive::ACTIVE); CHECK_NEAR(g.r.sps.back().vx, 0.5, 1e-5);
+    CHECK(g.t.drive() == Drive::ACTIVE); CHECK_NEAR(check::last(g.r.sps).vx, 0.5, 1e-5);
     CHECK_EQ(g.r.mode, uint32_t(GUIDED));
 }
 
@@ -291,8 +292,8 @@ TEST(non_finite_command_is_ignored) {
 TEST(ackermann_command_becomes_a_yaw_rate) {
     Rig g; g.engaged(); g.r.sps.clear();
     for (int i = 0; i < 40; ++i) { steer(g.t, 0.5f, 0.3f, ++g.seq, g.now); g.run(50); }
-    CHECK_NEAR(g.r.sps.back().vx, 0.5, 1e-5);
-    CHECK_NEAR(g.r.sps.back().yaw_rate, -0.5 * std::tan(0.3) / 0.6, 1e-5);   // steer + left = yaw rate - (NED)
+    CHECK_NEAR(check::last(g.r.sps).vx, 0.5, 1e-5);
+    CHECK_NEAR(check::last(g.r.sps).yaw_rate, -0.5 * std::tan(0.3) / 0.6, 1e-5);   // steer + left = yaw rate - (NED)
 }
 
 TEST(signs_forward_reverse_and_in_place) {
@@ -303,7 +304,7 @@ TEST(signs_forward_reverse_and_in_place) {
             g.run(50);
         }
         CHECK(g.t.drive() == Drive::ACTIVE);
-        return g.r.sps.back();
+        return check::last(g.r.sps);
     };
     const double w = 0.5 * std::tan(0.3) / 0.6;
     auto s = out(0.5f, 0.3f, true);  CHECK_NEAR(s.vx, 0.5, 1e-5);  CHECK_NEAR(s.yaw_rate, -w, 1e-5);
@@ -324,7 +325,7 @@ TEST(rule2_autopilot_silent) {
     CHECK(g.t.link() == Link::STALE); CHECK_EQ(g.count(Ev::LINK_STALE), 1);
     CHECK(g.t.drive() == Drive::IDLE);
     CHECK(!g.t.ego(g.now).valid);
-    CHECK_NEAR(g.r.sps.back().vx, 0, 1e-9);           // zeros go out although commands still arrive
+    CHECK_NEAR(check::last(g.r.sps).vx, 0, 1e-9);           // zeros go out although commands still arrive
     g.drive(0.5f, 0, 4000);
     CHECK(g.t.link() == Link::DOWN); CHECK_EQ(g.count(Ev::LINK_DOWN), 1);
     // recovery: the link comes back, nothing is re-engaged, nothing is armed or mode-switched
@@ -391,7 +392,7 @@ TEST(rule6_operator_sticks_in_guided) {
     g.drive(0.5f, 0, 600);
     CHECK(g.t.drive() == Drive::YIELDED); CHECK_EQ(g.count(Ev::YIELD_STICKS), 1);
     CHECK_EQ(g.r.mode, uint32_t(HOLD));
-    CHECK_NEAR(g.r.sps.back().vx, 0, 1e-9);
+    CHECK_NEAR(check::last(g.r.sps).vx, 0, 1e-9);
     CHECK_EQ(g.r.foreign_ids, 0);                     // nothing but heartbeat, COMMAND_LONG, setpoint was ever sent
 }
 
@@ -405,7 +406,7 @@ TEST(estop_zero_hold_forced_disarm_latched) {
     Rig g; g.engaged(); g.drive(0.8f, 0, 1500);
     g.t.estop(g.now);
     g.run(100);
-    CHECK_NEAR(g.r.sps.back().vx, 0, 1e-9);           // zero at once, no slew
+    CHECK_NEAR(check::last(g.r.sps).vx, 0, 1e-9);           // zero at once, no slew
     g.run(400);
     CHECK(!g.r.armed); CHECK_EQ(g.r.mode, uint32_t(HOLD));
     bool forced = false;
@@ -449,9 +450,9 @@ TEST(unanswered_command_is_retried_then_reported) {
     g.r.mode = MANUAL; g.run(1100);
     CHECK(g.t.set_mode(HOLD, g.now) == Refuse::OK);    // the safe direction is repeated
     g.run(2500);
-    CHECK_EQ(g.r.count_cmd(176), 3);
+    CHECK_EQ(g.r.count_cmd(176), 4);                   // 0, 0.5, 1 and 2 s after the request
     std::vector<int> conf; for (auto& c : g.r.cmds) if (c.command == 176) conf.push_back(c.confirmation);
-    CHECK(conf == std::vector<int>({0, 1, 2}));
+    CHECK(conf == std::vector<int>({0, 1, 2, 3}));
     int to = 0; for (auto& e : g.evs) to += e.kind == Ev::ACK_TIMEOUT && e.code == 176;
     CHECK_EQ(to, 1);
 }
@@ -473,7 +474,7 @@ TEST(disengage_zero_and_hold) {
     Rig g; g.engaged(); g.drive(0.5f, 0, 1000);
     g.t.disengage(g.now); g.run(300);
     CHECK(g.t.drive() == Drive::IDLE); CHECK_EQ(g.r.mode, uint32_t(HOLD));
-    CHECK_NEAR(g.r.sps.back().vx, 0, 1e-9); CHECK(g.r.armed);   // disengage does not disarm
+    CHECK_NEAR(check::last(g.r.sps).vx, 0, 1e-9); CHECK(g.r.armed);   // disengage does not disarm
     g.run(1500); size_t n = g.r.sps.size(); g.run(1000);
     CHECK_EQ(g.r.sps.size(), n);
 }
@@ -667,9 +668,10 @@ TEST(release_waits_for_the_estop_to_be_seen) {
     CHECK(g.t.release(g.now) == Refuse::OK); CHECK(g.t.drive() == Drive::IDLE);
 }
 
-TEST(estop_called_every_tick_is_one_estop) {
+TEST(estop_called_every_tick_is_one_until_it_is_confirmed) {
     Rig g; g.engaged(); g.drive(0.5f, 0, 500); g.r.cmds.clear();
-    for (int i = 0; i < 300; ++i) { g.t.estop(g.now); g.run(10); }
+    for (int i = 0; i < 300 && !g.t.estop_confirmed(); ++i) { g.t.estop(g.now); g.run(10); }
+    CHECK(g.t.estop_confirmed());
     int forced = 0; for (auto& c : g.r.cmds) forced += c.command == 400 && c.param2 == 21196.0f;
     CHECK(forced >= 1 && forced <= 4);                     // until the next heartbeat confirms, then silence
     CHECK_EQ(g.count(Ev::ESTOP), 1);
@@ -697,7 +699,7 @@ TEST(slew_goes_through_zero_and_keeps_its_limits) {
         if (a > 0 || (a == 0 && b == 0)) CHECK(a - b <= 2.5f * 0.06f + 1e-6f);     // decel
         else CHECK(a - b <= 1.0f * 0.06f + 1e-6f);          // accel in the new direction
     }
-    CHECK(neg); CHECK_NEAR(g.r.sps.back().vx, -0.8, 1e-5);
+    CHECK(neg); CHECK_NEAR(check::last(g.r.sps).vx, -0.8, 1e-5);
 }
 
 TEST(a_restarted_or_wrapped_publisher_drives_on) {
@@ -707,11 +709,11 @@ TEST(a_restarted_or_wrapped_publisher_drives_on) {
     };
     feed(0.3f, 5000000, 20);
     feed(0.6f, 1, 20);                                       // the publisher restarted: its commands are newer
-    CHECK_NEAR(g.r.sps.back().vx, 0.6, 1e-5);
+    CHECK_NEAR(check::last(g.r.sps).vx, 0.6, 1e-5);
     feed(0.5f, 7, 5);                                        // just behind the last number: still newer
     feed(0.2f, 0xFFFFFFF0u, 16);
     feed(0.1f, 0, 20);                                       // wrap
-    CHECK_NEAR(g.r.sps.back().vx, 0.1, 1e-5);
+    CHECK_NEAR(check::last(g.r.sps).vx, 0.1, 1e-5);
 }
 
 TEST(events_are_delivered_after_the_state_and_callbacks_may_call_back) {
@@ -739,9 +741,10 @@ TEST(one_lost_heartbeat_is_not_a_stale_link) {
 TEST(stale_link_zeros_and_hold_until_down) {
     Rig g; g.engaged(); g.drive(0.5f, 0, 1000);
     g.r.silent = true; g.r.cmds.clear(); g.r.mode = GUIDED;
-    g.drive(0.5f, 0, 1600); g.r.mode = GUIDED; size_t n = g.r.sps.size();
-    g.drive(0.5f, 0, 3000);                                 // STALE: zeros and HOLD keep going out
-    CHECK(g.r.sps.size() > n + 40); CHECK_EQ(nonzero_sps(g.r, n), 0);
+    size_t n = 0; g.r.ignore_cmds = true;
+    g.drive(0.5f, 0, 1550); n = g.r.sps.size();
+    g.drive(0.5f, 0, 3000);                                 // STALE: zeros for half a second, HOLD goes on
+    CHECK(g.r.sps.size() >= n + 7 && g.r.sps.size() <= n + 11); CHECK_EQ(nonzero_sps(g.r, n), 0);
     CHECK(g.r.count_cmd(176, HOLD) >= 3); CHECK_EQ(g.r.count_cmd(176, GUIDED), 0); CHECK_EQ(g.r.count_cmd(400), 0);
 }
 
@@ -759,9 +762,9 @@ TEST(pinned_estop_forces_disarm_and_hold_out_of_the_passengers_manual) {
     Rig g; g.r.mode = MANUAL; g.r.armed = true; g.r.rc[2] = 1800; g.up(); g.r.cmds.clear();
     g.r.ignore_cmds = true;
     g.t.estop(g.now); g.run(4000);
-    CHECK_EQ(forced_disarms(g.r), 8);                       // both, every 500 ms, until a heartbeat shows them
-    CHECK_EQ(g.r.count_cmd(176, HOLD), 8);
-    CHECK_EQ(g.r.count_cmd(176), 8); CHECK_EQ(g.r.count_cmd(400), 8);
+    CHECK_EQ(forced_disarms(g.r), 5);                       // both, after 0, 0.5, 1, 2, 3 s ... until a heartbeat shows them
+    CHECK_EQ(g.r.count_cmd(176, HOLD), 5);
+    CHECK_EQ(g.r.count_cmd(176), 5); CHECK_EQ(g.r.count_cmd(400), 5);
     g.r.ignore_cmds = false; g.run(2000);
     CHECK(!g.r.armed); CHECK_EQ(g.r.mode, uint32_t(HOLD)); CHECK(g.t.estop_confirmed());
     g.r.cmds.clear(); g.run(3000); CHECK_EQ(forced_disarms(g.r), 0);
@@ -782,7 +785,7 @@ TEST(pinned_disarm_and_mode_requests_are_taken_while_the_passenger_drives) {
     {   Rig g; manual(g); CHECK(g.t.arm(g.now) == Refuse::MODE); CHECK(g.t.engage(g.now) == Refuse::MODE); }
 }
 
-// 3. Sticks moved in GUIDED: the connector asks for HOLD itself, up to three times. It learns the mode from the
+// 3. Sticks moved in GUIDED: the connector asks for HOLD itself, until a heartbeat shows that GUIDED has ended. It learns the mode from the
 //    1 Hz heartbeat, so a passenger who takes over with stick AND mode switch can be put back into HOLD.
 TEST(pinned_stick_yield_requests_hold_and_can_undo_a_switch_to_manual) {
     Rig g; g.engaged(); g.drive(0.5f, 0, 1000); g.r.cmds.clear();
@@ -793,19 +796,19 @@ TEST(pinned_stick_yield_requests_hold_and_can_undo_a_switch_to_manual) {
     CHECK_EQ(g.r.count_cmd(176, HOLD), 1); CHECK_EQ(g.r.mode, uint32_t(HOLD));
     {   Rig h; h.engaged(); h.drive(0.5f, 0, 1000); h.r.cmds.clear();
         h.r.ignore_cmds = true; h.r.rc[2] = 1800; h.drive(0.5f, 0, 4000);
-        CHECK_EQ(h.r.count_cmd(176, HOLD), 3); CHECK_EQ(h.r.count_cmd(176), 3); }
+        CHECK_EQ(h.r.count_cmd(176, HOLD), 5); CHECK_EQ(h.r.count_cmd(176), 5); }
 }
 
-// 4. A link that goes stale while driving: HOLD at once, then every second with zero setpoints, until DOWN.
-TEST(pinned_stale_link_hold_is_repeated_each_second_until_down) {
+// 4. A link that goes stale while driving: HOLD at once, then after 0.5 and 1 s and every second, also when DOWN.
+TEST(pinned_stale_link_hold_is_repeated_without_end) {
     Rig g; g.engaged(); g.drive(0.5f, 0, 1000);
     g.r.silent = true; g.r.cmds.clear(); g.r.cmd_ms.clear();
     g.drive(0.5f, 0, 7000);
     CHECK(g.t.link() == Link::DOWN);
-    CHECK_EQ(g.r.count_cmd(176, HOLD), 4);                          // about 1.5, 2.5, 3.5 and 4.5 s after the last frame
-    CHECK_EQ(g.r.count_cmd(176), 4); CHECK_EQ(g.r.count_cmd(400), 0);
+    CHECK_EQ(g.r.count_cmd(176, HOLD), 7);                          // about 1.5, 2, 2.5, 3.5 ... 6.5 s after the last frame
+    CHECK_EQ(g.r.count_cmd(176), 7); CHECK_EQ(g.r.count_cmd(400), 0);
     std::vector<uint64_t> at; for (size_t i = 0; i < g.r.cmds.size(); ++i) if (g.r.cmds[i].command == 176) at.push_back(g.r.cmd_ms[i]);
-    for (size_t i = 1; i < at.size(); ++i) CHECK_EQ(at[i] - at[i - 1], uint64_t(1000));
+    for (size_t i = 1; i < at.size(); ++i) CHECK_EQ(at[i] - at[i - 1], uint64_t(i < 3 ? 500 : 1000));
     const size_t n = g.r.sps.size(); g.drive(0.5f, 0, 2000); CHECK_EQ(g.r.sps.size(), n);
     // while the passenger drives (we were not driving), a stale link sends no HOLD
     Rig h; h.r.mode = MANUAL; h.r.armed = true; h.up(); h.r.cmds.clear(); h.r.silent = true; h.run(7000);
@@ -833,7 +836,7 @@ TEST(pinned_requests_alone_lead_from_an_estop_back_to_driving) {
     g.run(3000); CHECK(!g.r.armed); CHECK_EQ(g.r.count_cmd(400), 0); CHECK_EQ(g.r.count_cmd(176), 0);       // nor after the release
     CHECK(g.t.arm(g.now) == Refuse::OK); g.run(1200); CHECK(g.r.armed);
     CHECK(g.t.engage(g.now) == Refuse::OK); g.run(1300); g.drive(0.5f, 0, 1000);
-    CHECK(g.t.drive() == Drive::ACTIVE); CHECK_NEAR(g.r.sps.back().vx, 0.5, 1e-5);
+    CHECK(g.t.drive() == Drive::ACTIVE); CHECK_NEAR(check::last(g.r.sps).vx, 0.5, 1e-5);
 }
 
 // 7. The latch is in this object only: a restarted connector starts in IDLE and will arm.
@@ -850,7 +853,7 @@ TEST(pinned_ackermann_wheelbase_is_a_scale_and_cannot_turn_in_place) {
         Config c; c.wheelbase = wb;
         Rig g(c); g.engaged(); g.r.sps.clear();
         for (int i = 0; i < 40; ++i) { steer(g.t, v, angle, ++g.seq, g.now); g.run(50); }
-        return double(-g.r.sps.back().yaw_rate);
+        return double(-check::last(g.r.sps).yaw_rate);
     };
     CHECK_NEAR(yaw(0.5f, 0.3f, 0.6f), 2 * yaw(0.5f, 0.3f, 1.2f), 1e-5);
     CHECK_NEAR(yaw(0.0f, 1.0f, 0.6f), 0, 1e-9);
@@ -859,6 +862,7 @@ TEST(pinned_ackermann_wheelbase_is_a_scale_and_cannot_turn_in_place) {
 
 // 9. The numbers a reader of MavReply and MavEvent sees; system.mavlink names them.
 TEST(pinned_stale_data_is_refusal_eleven) { CHECK_EQ(int(Refuse::STALE_DATA), 11); CHECK_EQ(int(Refuse::CONFIG), 12);
+    CHECK_EQ(int(Refuse::STOPPING), 13); CHECK_EQ(int(Refuse::TOO_SOON), 14); CHECK_EQ(int(Ev::RELEASE_NEEDED), 25);
     CHECK_EQ(int(Ev::REPLY), 21); CHECK_EQ(int(Ev::WITHDRAWN), 22); CHECK_EQ(int(Ev::CONDITION_LOST), 23); CHECK_EQ(int(Ev::CMD_REFUSED), 24);
     CHECK_EQ(int(CmdRefuse::DISABLED), 8); }
 

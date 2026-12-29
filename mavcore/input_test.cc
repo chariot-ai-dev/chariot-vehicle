@@ -92,11 +92,11 @@ TEST(a_hold_is_done_when_a_heartbeat_shows_it) {
         for (uint64_t s = 1080; s <= 4000; s += 10) { b.at(s); if (s == 1550) b.hb(GUIDED, true); if (s == 2550) b.hb(GUIDED, true); if (s % 50 == 0) { b.rc(); b.ekf(); } b.tick(); }
         return b.cmds(176, float(HOLD));
     };
-    CHECK_EQ(holds([](Bench&) {}), 3);                               // unanswered
-    CHECK_EQ(holds([](Bench& b) { b.ack(176, 0, 1, 42); }), 3);      // the answer to someone else's
-    CHECK_EQ(holds([](Bench& b) { b.ack(176, 0, 7, 191); }), 3);
-    CHECK_EQ(holds([](Bench& b) { b.ack(176, 5); }), 3);             // in progress
-    CHECK_EQ(holds([](Bench& b) { b.ack(176); }), 3);                // a second ACK of the GUIDED before: heartbeats say no
+    CHECK_EQ(holds([](Bench&) {}), 4);                               // unanswered: 0, 0.5, 1 and 2 s after the stop
+    CHECK_EQ(holds([](Bench& b) { b.ack(176, 0, 1, 42); }), 4);      // the answer to someone else's
+    CHECK_EQ(holds([](Bench& b) { b.ack(176, 0, 7, 191); }), 4);
+    CHECK_EQ(holds([](Bench& b) { b.ack(176, 5); }), 4);             // in progress
+    CHECK_EQ(holds([](Bench& b) { b.ack(176); }), 4);                // a second ACK of the GUIDED before: heartbeats say no
     // accepted, and the next heartbeat shows it: once, even without a target in the ACK
     Bench b; b.active(); b.at(1060); b.t.disengage(b.now); b.tick(); b.at(1070); b.ack(176, 0, 0, 0);
     CHECK_EQ(b.t.pending_commands(), size_t(1));
@@ -112,6 +112,35 @@ TEST(answers_to_others_are_not_ours) {
         CHECK(b.t.drive() == Drive::ENGAGING);                                           // and nobody granted it
         b.ack(176); b.tick(); CHECK(b.t.drive() == Drive::ACTIVE);
     }
+}
+
+TEST(after_a_refused_mode_the_next_try_waits_two_seconds) {
+    // the controller wants 2 s without a request after a refused one, and each earlier try starts them again
+    Bench b; b.engaging(); b.at(1020); b.ack(176, 4); b.tick();
+    CHECK(b.t.drive() == Drive::IDLE); CHECK_EQ(b.count(Ev::ENGAGE_FAILED), 1);
+    for (uint64_t s = 1030; s <= 3110; s += 10) {
+        b.at(s); if (s % 50 == 0) b.good(HOLD);
+        CHECK(b.t.engage(b.now) == Refuse::TOO_SOON); CHECK(b.t.set_mode(MANUAL, b.now) == Refuse::TOO_SOON); b.tick();
+    }
+    CHECK_EQ(b.cmds(176, float(GUIDED)), 1); CHECK_EQ(b.cmds(176, float(MANUAL)), 0);           // and by itself it repeats nothing
+    CHECK(b.t.set_mode(HOLD, b.now) == Refuse::OK);                                            // a stop never waits
+    b.tick(); b.at(3120); b.good(HOLD); CHECK(b.t.engage(b.now) == Refuse::OK);
+}
+
+TEST(the_operator_is_told_to_use_the_release_switch) {
+    auto text = [](Bench& b, const char* t) { mav::Statustext m; m.severity = 2; for (size_t i = 0; t[i] && i < m.text.size(); ++i) m.text[i] = t[i]; b.rxm(m); };
+    Bench b; b.active(); b.at(1060); b.t.disengage(b.now); b.tick(); CHECK(b.t.state().brake == Brake::UNKNOWN);
+    b.at(1070); text(b, "Parking brake ON: self-driving ended"); b.good(HOLD);
+    CHECK(b.t.state().brake == Brake::SET); CHECK_EQ(b.count(Ev::RELEASE_NEEDED), 1);
+    b.at(1080); text(b, "Parking brake set. Rider: let go, centre, re-grip"); CHECK_EQ(b.count(Ev::RELEASE_NEEDED), 1);       // a reminder, no news
+    // a text can get lost, so it forbids nothing: the controller refuses, and the reason is said again
+    CHECK(b.t.engage(b.now) == Refuse::OK); b.tick(); b.at(1090); b.ack(176, 4);
+    CHECK_EQ(b.count(Ev::RELEASE_NEEDED), 2); CHECK_EQ(b.count(Ev::ENGAGE_FAILED), 1);
+    b.at(1100); text(b, "Parking brake released by the radio"); CHECK(b.t.state().brake == Brake::RELEASED);
+    b.at(1110); text(b, "Parking brake ON: release expired"); CHECK_EQ(b.count(Ev::RELEASE_NEEDED), 3);
+    b.reopen(); b.at(1120); b.tick(); CHECK(b.t.state().brake == Brake::UNKNOWN);
+    // a refusal without that text names no switch: any rover can refuse GUIDED
+    Bench c; c.engaging(); c.at(1020); c.ack(176, 4); CHECK_EQ(c.count(Ev::RELEASE_NEEDED), 0); CHECK_EQ(c.count(Ev::ENGAGE_FAILED), 1);
 }
 
 TEST(a_hold_is_not_repeated_over_someone_elses_mode) {
@@ -171,7 +200,7 @@ TEST(a_request_that_never_left_is_reported) {
         CHECK_EQ(b.count(Ev::ENGAGE_FAILED), 1); CHECK_EQ(b.reason(Ev::ENGAGE_FAILED), int(Refuse::EKF)); }
     {   Bench b; b.up(false); b.at(1010); b.t.arm(b.now); b.tick(); b.at(1020); b.t.disarm(b.now); b.tick();
         CHECK_EQ(b.count(Ev::WITHDRAWN), 0); }                       // it had left
-    {   Bench b; b.up(false); b.c.transport.close(); b.at(1010); b.c.service(b.t, b.now, false);
+    {   Bench b; b.up(false); b.c.transport.close(); b.at(1010); b.c.service(b.t, false);
         CHECK(b.t.arm(b.now) == Refuse::LINK); }                     // a closed channel is not an OK
 }
 
@@ -268,7 +297,7 @@ TEST(a_clamped_command_keeps_its_curvature) {
         Bench b; b.engaging(); b.at(1020); b.ack(176); b.hb(GUIDED, true); b.tick();
         for (; b.now < 3000;) { b.at(b.now + 10); if (b.now % 50 == 0) { b.good(GUIDED); b.steer(v, a); } b.tick(); }
         CHECK_EQ(b.count(Ev::CLAMPED), v > 1 ? 1 : 0);
-        return b.sps().back();
+        return check::last(b.sps());
     };
     const double curv = std::tan(0.3) / 0.6;
     auto s = out(0.5f, 0.3f); CHECK_NEAR(s.vx, 0.5, 1e-5); CHECK_NEAR(s.w, -0.5 * curv, 1e-5);
@@ -302,6 +331,10 @@ TEST(with_wrong_parameters_it_shows_and_stops_but_does_not_move) {
     CHECK(b.t.set_mode(HOLD, b.now) == Refuse::OK); CHECK(b.t.disarm(b.now) == Refuse::OK);
     b.at(1010); b.t.estop(b.now); b.tick(); CHECK_EQ(b.cmds(400, 21196.0f), 1); CHECK_EQ(b.cmds(400, 0) , 1);
     int arms = 0; for (auto& g : b.got) arms += g.cmd == 400 && g.p1 > 0; CHECK_EQ(arms, 0);
+    // it stops with the default values, not with the wrong one: this one would address the stop to nobody
+    Config d; d.vehicle_sysid = 0;
+    Bench e(d); e.up(false); CHECK(e.t.link() == Link::UP); e.at(1010); e.t.estop(e.now); e.tick();
+    CHECK_EQ(e.cmds(400, 21196.0f), 1); for (auto& g : e.got) if (g.cmd) CHECK_EQ(g.sys, 1);
 }
 
 // ---- 9. old and invalid telemetry ------------------------------------------------------------------------------------

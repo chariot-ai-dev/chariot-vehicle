@@ -46,7 +46,7 @@ struct Rig {
     uint32_t seq = 0;
     bool verbose = false;
     explicit Rig(Config c)
-        : t(c, link.out(),
+        : t(c, link.channel(),
             [this](const Event& e) {
                 evs.push_back(e);
                 if (e.kind == Ev::STATUSTEXT) std::printf("           | %s\n", e.text.c_str());
@@ -67,9 +67,9 @@ struct Rig {
                 if (n > 0) watch.feed(buf, size_t(n), [this](const mav::Frame& f) { mav::decode(f, w_att); mav::decode(f, w_pos); });
                 continue;
             }
-            link.service(t, now_ms(), false);
+            link.service(t, false);
             if (each) each();
-            link.service(t, now_ms(), true);
+            link.service(t, true);
         }
     }
     bool until(const std::function<bool()>& pred, uint64_t timeout_ms, const std::function<void()>& each = {}) {
@@ -81,7 +81,10 @@ struct Rig {
         run(ms, true, [&] { if (now_ms() - last >= 50) { last = now_ms(); t.set_cmd(TwistCmd{float(v), float(w), last, ++seq}, last); } });
     }
     int count(Ev k) const { int c = 0; for (auto& e : evs) c += e.kind == k; return c; }
+    // a stop stands until a heartbeat shows it; till then arm and engage are refused
+    bool settled() { return until([&] { return t.health(now_ms()).stops == 0; }, 3000); }
     bool arm(uint64_t timeout_ms) {
+        settled();
         for (uint64_t end = now_ms() + timeout_ms; now_ms() < end;) {
             const Refuse r = t.arm(now_ms());
             if (r != Refuse::OK) { std::printf("           . arm refused locally: %s\n", to_string(r)); run(1000); continue; }
@@ -90,6 +93,7 @@ struct Rig {
         return false;
     }
     bool engage() {
+        settled();
         const Refuse r = t.engage(now_ms());
         if (r != Refuse::OK) { std::printf("           . engage refused: %s\n", to_string(r)); return false; }
         return until([&] { return t.drive() == Drive::ACTIVE; }, 3000);
@@ -126,7 +130,7 @@ int main(int argc, char** argv) {
     step("state in: attitude + EKF report + SYS_STATUS", g.until([&] { return vs.have_att && vs.have_ekf && vs.sensors_present; }, 10000),
          fmt("ekf flags 0x%x battery %.1f V rc channels %d", vs.ekf_flags, vs.battery_v, vs.rc_count));
     // 2. mode HOLD, the EKF position, arming
-    step("set mode HOLD", g.t.set_mode(HOLD, now_ms()) == Refuse::OK && g.until([&] { return vs.mode == HOLD; }, 5000));
+    step("set mode HOLD", g.t.set_mode(HOLD, now_ms()) == Refuse::OK && g.until([&] { return vs.mode == HOLD; }, 5000) && g.settled());
     step("engage refused while disarmed", g.t.engage(now_ms()) == Refuse::NOT_ARMED);
     if (!nocompass) {
         step("EKF position (GPS + compass)", g.until([&] { return g.t.ekf_position_ok() && g.t.ego(now_ms()).valid; }, 90000),

@@ -21,7 +21,7 @@ constexpr uint32_t kTickMs = 10;
 uint64_t now_ms() { return steady_ms(); }
 // What the reader has deposited comes before whatever woke us: a request or a command is judged by the
 // newest state, and a takeover that waits in the buffer counts first.
-void catch_up(mavcore::Terminator& t) { MavHub::instance().link.service(t, now_ms(), false); }
+void catch_up(mavcore::Terminator& t) { MavHub::instance().link.service(t, false); }
 uint64_t wall_ns() {
     timespec ts{}; clock_gettime(CLOCK_REALTIME, &ts);
     return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
@@ -40,7 +40,7 @@ void MavCtrl::init(MavCtrlState& s) {
 
     auto& hub = MavHub::instance();
     s.term = std::make_unique<mavcore::Terminator>(
-        c, hub.link.out(),
+        c, hub.link.channel(),
         [this](const mavcore::Event& e) {
             const MavEvent m = event_message(e, now_ms());
             broadcast_event_out_event(m);
@@ -70,10 +70,10 @@ void MavCtrl::handle_info(const char* info, MavCtrlState& s) {
     const bool tick = std::strcmp(info, "tick") == 0;
     if (!tick && std::strcmp(info, "rx") != 0) return;
 
-    const uint64_t now = now_ms();
     auto& t = *s.term;
-    hub.link.service(t, now, tick);           // the received bytes, whichever message woke us; then the timers
+    hub.link.service(t, tick);                // the received bytes, whichever message woke us; then the timers
     if (!tick) return;
+    const uint64_t now = now_ms();
 
     // EgoState: one per new position sample, only while the EKF has a position
     const mavcore::Ego e = t.ego(now);

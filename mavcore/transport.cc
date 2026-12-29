@@ -20,7 +20,6 @@ bool fail(std::string* err, const std::string& what) {
     if (err) *err = what + ": " + std::strerror(errno);
     return false;
 }
-constexpr uint64_t kSpoilt = ~uint64_t(0);        // the key of a withdrawn half-sent frame
 
 speed_t baud_const(long b) {
     switch (b) {
@@ -126,10 +125,7 @@ void Transport::close() {
 }
 
 void Transport::close_locked() {
-    if (off_ > 0) lost_.push_back(cur_.key);
-    for (const auto& q : q_) for (const auto& i : q) lost_.push_back(i.key);
-    for (auto& q : q_) q.clear();
-    q_bytes_ = 0; off_ = 0; conn_ = 0;
+    q_.clear(); q_bytes_ = 0; off_ = 0; conn_ = 0; full_ = false;
     const int fd = fd_.exchange(-1);
     if (fd >= 0 && have_tio_) tcsetattr(fd, TCSANOW, &tio_saved_);      // leave the port as we found it
     have_tio_ = false;
@@ -182,147 +178,96 @@ long Transport::sys_write(int fd, const uint8_t* b, size_t n) {
     return k;
 }
 
-bool Transport::send(uint64_t conn, Out kind, uint64_t key, const uint8_t* buf, size_t n, uint64_t now,
-                     uint64_t expires) {
+Put Transport::put(uint64_t conn, const uint8_t* buf, size_t n) {
     std::lock_guard<std::mutex> l(wmu_);
-    now_ = std::max(now_, now);
-    return conn != 0 && conn == conn_ && send_locked(kind, key, buf, n, expires);
+    return conn != 0 && conn == conn_ ? put_locked(buf, n) : Put::GONE;
+}
+
+Put Transport::resume(uint64_t conn) {
+    std::lock_guard<std::mutex> l(wmu_);
+    return conn != 0 && conn == conn_ ? resume_locked() : Put::GONE;
+}
+
+void Transport::spoil(uint64_t conn) {
+    std::lock_guard<std::mutex> l(wmu_);
+    if (conn == 0 || conn != conn_ || off_ == 0) return;
+    uint8_t& b = cur_.back();
+    b ^= 0xFF; if (b == 0xFD || b == 0xFE) b ^= 0x55;      // never a frame start
+}
+
+Put Transport::put_locked(const uint8_t* buf, size_t n) {
+    if (fd_.load() < 0) return Put::GONE;
+    if (off_ > 0) return Put::FULL;                        // the one before must end first
+    if (udp_) {
+        const bool ok = have_peer_ && ::sendto(fd_.load(), buf, n, MSG_NOSIGNAL, reinterpret_cast<sockaddr*>(&peer_),
+                                               sizeof(peer_)) == static_cast<ssize_t>(n);
+        refused_ += have_peer_ && !ok;
+        return ok ? Put::DONE : Put::REFUSED;
+    }
+    cur_.assign(buf, buf + n);
+    return resume_locked();
+}
+
+// One write(), and what it says about cur_ from off_ on. One frame per write().
+Put Transport::resume_locked() {
+    const int fd = fd_.load();
+    if (fd < 0) return Put::GONE;
+    if (cur_.empty()) return Put::DONE;
+    full_ = false;
+    long k;
+    do k = sys_write(fd, cur_.data() + off_, cur_.size() - off_); while (k < 0 && errno == EINTR);
+    if (k > 0) {
+        off_ += size_t(k);
+        if (off_ < cur_.size()) return Put::BEGUN;         // a short write: the rest of THIS frame next
+        cur_.clear(); off_ = 0;
+        return Put::DONE;
+    }
+    if (k == 0 || errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS || errno == ENOMEM) {
+        if (off_ == 0) cur_.clear();
+        full_ = true;
+        return Put::FULL;
+    }
+    if ((errno == EMSGSIZE || errno == EINVAL || errno == E2BIG) && off_ == 0) {
+        cur_.clear(); ++refused_;                          // the channel does not take this frame: the link stays
+        return Put::REFUSED;
+    }
+    close_locked();                                        // EIO, ENXIO, EPIPE, EBADF ...: the device is gone
+    return Put::GONE;
 }
 
 bool Transport::write(const uint8_t* buf, size_t n) {
     std::lock_guard<std::mutex> l(wmu_);
-    return send_locked(Out::CONTROL, 0, buf, n, kNever);
-}
-
-bool Transport::send_locked(Out kind, uint64_t key, const uint8_t* buf, size_t n, uint64_t expires) {
-    const int fd = fd_.load();
-    if (fd < 0) return false;
-    if (udp_) {
-        if (!have_peer_) return false;
-        const bool ok = ::sendto(fd, buf, n, MSG_NOSIGNAL, reinterpret_cast<sockaddr*>(&peer_), sizeof(peer_)) ==
-                        static_cast<ssize_t>(n);
-        refused_ += !ok;
-        return ok;
-    }
-    bool taken = true;
-    const uint64_t id = ++ids_;
-    if (kind == Out::MOTION) {
-        auto& q = q_[size_t(kind)];
-        withdrawn_ += q.size(); q.clear();
-        q.push_back({kind, key, {buf, buf + n}, expires, id});
-    } else {
-        if (key) erase_key(key);
-        auto& ctl = q_[size_t(Out::CONTROL)];
-        while (kind == Out::STOP && q_bytes_ + n > kTxQueueLimit && !ctl.empty()) {
-            q_bytes_ -= ctl.back().f.size(); ctl.pop_back(); ++drops_;
-        }
-        if (q_bytes_ + n > kTxQueueLimit) { ++drops_; taken = false; }
-        else { q_[size_t(kind)].push_back({kind, key, {buf, buf + n}, expires, id}); q_bytes_ += n; }
-    }
+    if (fd_.load() < 0 || (udp_ && !have_peer_)) return false;
+    if (q_bytes_ + n > kTxQueueLimit) { ++drops_; flush_locked(); return false; }
+    q_.emplace_back(buf, buf + n); q_bytes_ += n;
     flush_locked();
-    return taken && fd_.load() >= 0 && refused_id_ != id;
+    return fd_.load() >= 0;
 }
 
-void Transport::erase_key(uint64_t key) {
-    for (auto& q : q_)
-        for (auto it = q.begin(); it != q.end();) {
-            if (it->key != key) { ++it; continue; }
-            if (it->kind != Out::MOTION) q_bytes_ -= it->f.size();
-            it = q.erase(it); ++withdrawn_;
-        }
-}
-
-// A frame that has begun to leave cannot be taken back without cutting the stream: its last byte, half of
-// the checksum, is made wrong, so the receiver drops it. The byte is never a frame start.
-void Transport::spoil() {
-    if (off_ == 0) return;
-    uint8_t& b = cur_.f.back();
-    if (cur_.key == kSpoilt) return;
-    b ^= 0xFF; if (b == 0xFD || b == 0xFE) b ^= 0x55;
-    cur_.key = kSpoilt; ++withdrawn_;
-}
-
-bool Transport::pending(uint64_t key) {
+void Transport::flush() {
     std::lock_guard<std::mutex> l(wmu_);
-    if (off_ > 0 && cur_.key == key) return true;
-    for (const auto& q : q_) for (const auto& i : q) if (i.key == key) return true;
-    return std::find(lost_.begin(), lost_.end(), key) != lost_.end();
-}
-
-void Transport::cancel(uint64_t key) {
-    std::lock_guard<std::mutex> l(wmu_);
-    if (off_ > 0 && cur_.key == key) spoil();
-    erase_key(key);
-}
-
-void Transport::cancel_motion() {
-    std::lock_guard<std::mutex> l(wmu_);
-    if (off_ > 0 && cur_.kind == Out::MOTION) spoil();
-    auto& q = q_[size_t(Out::MOTION)];
-    withdrawn_ += q.size(); q.clear();
-}
-
-void Transport::cancel_all() {
-    std::lock_guard<std::mutex> l(wmu_);
-    spoil();
-    for (auto& q : q_) { withdrawn_ += q.size(); q.clear(); }
-    q_bytes_ = 0; lost_.clear();
-}
-
-void Transport::flush(uint64_t now) {
-    std::lock_guard<std::mutex> l(wmu_);
-    now_ = std::max(now_, now);
     flush_locked();
 }
 
 void Transport::flush_locked() {
-    const int fd = fd_.load();
-    if (fd < 0 || udp_) return;                            // closed: nothing is queued; UDP never queues
     for (;;) {
-        std::deque<Item>* q = nullptr;
-        if (off_ > 0) {
-            if (cur_.kind == Out::MOTION && now_ >= cur_.expires) spoil();
-        } else {
-            for (auto& x : q_) {
-                while (!x.empty() && now_ >= x.front().expires) {
-                    if (x.front().kind != Out::MOTION) q_bytes_ -= x.front().f.size();
-                    x.pop_front(); ++withdrawn_;
-                }
-                if (!x.empty()) { q = &x; break; }
-            }
-            if (!q) return;
-        }
-        const std::vector<uint8_t>& f = q ? q->front().f : cur_.f;
-        const long k = sys_write(fd, f.data() + off_, f.size() - off_);   // one frame per write()
-        if (k > 0) {
-            if (q) {                                       // it has begun to leave
-                cur_ = std::move(q->front()); q->pop_front();
-                if (cur_.kind != Out::MOTION) q_bytes_ -= cur_.f.size();
-            }
-            off_ += size_t(k);
-            if (off_ >= cur_.f.size()) off_ = 0;           // done; else a short write: the rest of THIS frame next
-        } else if (k < 0 && errno == EINTR) {
+        Put p;
+        if (off_ > 0) p = resume_locked();
+        else if (q_.empty()) return;
+        else {
+            const std::vector<uint8_t> f = q_.front();
+            p = put_locked(f.data(), f.size());
+            if (p == Put::GONE || p == Put::FULL) return;
+            q_.pop_front(); q_bytes_ -= f.size();
             continue;
-        } else if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS || errno == ENOMEM)) {
-            return;                                        // no room now: the next flush (10 ms) tries again
-        } else if (k < 0 && (errno == EMSGSIZE || errno == EINVAL || errno == E2BIG) && q) {
-            ++refused_; refused_id_ = q->front().id;                                    // the channel refuses this frame: drop it, keep the link
-            if (q->front().kind != Out::MOTION) q_bytes_ -= f.size();
-            q->pop_front();
-        } else if (k == 0) {
-            return;                                        // nothing taken: try later
-        } else {
-            close_locked();                                // EIO, ENXIO, EPIPE, EBADF ...: the device is gone
-            return;
         }
+        if (p == Put::FULL || p == Put::GONE) return;
     }
 }
 
 size_t Transport::queued() {
     std::lock_guard<std::mutex> l(wmu_);
-    size_t n = off_ > 0 ? cur_.f.size() - off_ : 0;
-    for (const auto& q : q_) for (const auto& i : q) n += i.f.size();
-    return n;
+    return (off_ > 0 ? cur_.size() - off_ : 0) + q_bytes_;
 }
 
 }  // namespace mavcore

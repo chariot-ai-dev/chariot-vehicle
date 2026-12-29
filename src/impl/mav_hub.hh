@@ -3,7 +3,6 @@
 // terminator and writes frames. All Theia communication is MavCtrl's.
 #pragma once
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <mutex>
 
@@ -23,9 +22,6 @@ struct MavHub {
     static MavHub& instance() { static MavHub h; return h; }
 };
 
-inline uint64_t steady_ms() {                // the one clock of both threads
-    using namespace std::chrono;
-    return uint64_t(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
-}
+using mavcore::steady_ms;                    // the one clock of both threads
 
 }  // namespace ara::vehicle

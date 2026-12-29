@@ -234,7 +234,7 @@ TEST(rpmsg_a_zero_byte_read_is_not_an_end) {
     ::close(m); ::close(sl);
 }
 
-// ---- the outbox: what waits, in which order it leaves, and what is taken back --------------------------
+// ---- put, resume, spoil: one frame at a time ------------------------------------------------------------
 namespace {
 struct Pty {
     int m, sl; char name[128]; std::vector<std::vector<uint8_t>> wire; bool busy = false; Transport t;
@@ -245,39 +245,48 @@ struct Pty {
             const uint8_t* p = static_cast<const uint8_t*>(b); wire.emplace_back(p, p + n); return long(n); });
     }
     ~Pty() { t.close(); ::close(m); ::close(sl); }
-    bool put(Out k, uint64_t key, uint8_t fill, size_t n = 20, uint64_t exp = kNever) {
-        const std::vector<uint8_t> f(n, fill); return t.send(t.connection(), k, key, f.data(), n, 0, exp);
-    }
-    std::vector<int> order() const { std::vector<int> o; for (auto& f : wire) o.push_back(f[0]); return o; }
+    Put put(uint8_t fill, size_t n = 20) { const std::vector<uint8_t> f(n, fill); return t.put(t.connection(), f.data(), n); }
 };
 }  // namespace
 
-TEST(outbox_stop_control_motion_and_one_frame_per_key) {
+TEST(put_keeps_nothing_that_has_not_begun) {
     Pty p; p.busy = true;
-    p.put(Out::MOTION, 2, 1); p.put(Out::CONTROL, 10, 2); p.put(Out::CONTROL, 11, 3); p.put(Out::STOP, 12, 4);
-    p.put(Out::MOTION, 2, 5); p.put(Out::CONTROL, 10, 6); p.put(Out::STOP, 11, 7);       // each replaces its predecessor
-    CHECK(p.t.pending(10)); CHECK(!p.t.pending(99)); p.put(Out::CONTROL, 13, 8); p.t.cancel(13);
-    p.busy = false; p.t.flush();
-    CHECK(p.order() == std::vector<int>({4, 7, 6, 5})); CHECK(!p.t.pending(10)); CHECK_EQ(p.t.queued(), size_t(0));
+    CHECK(p.put(1) == Put::FULL); CHECK(p.put(2) == Put::FULL); CHECK(p.t.full()); CHECK_EQ(p.t.queued(), size_t(0));
+    p.busy = false;
+    CHECK(p.t.resume(p.t.connection()) == Put::DONE); CHECK_EQ(p.wire.size(), size_t(0));
+    CHECK(p.put(3) == Put::DONE); CHECK(!p.t.full()); CHECK_EQ(p.wire.size(), size_t(1)); CHECK_EQ(int(p.wire[0][0]), 3);
 }
 
-TEST(outbox_a_full_queue_makes_room_for_a_stop) {
-    Pty p; p.busy = true;
-    int taken = 0; for (uint64_t k = 100; k < 200; ++k) taken += p.put(Out::CONTROL, k, 1, 100);
-    CHECK_EQ(taken, 20); CHECK(p.put(Out::STOP, 1, 9, 100)); CHECK(p.put(Out::STOP, 2, 8, 100));
-    p.busy = false; p.t.flush(); auto o = p.order();
-    CHECK(o.size() == 20 && o[0] == 9 && o[1] == 8);
+TEST(a_frame_that_has_begun_ends_first_and_can_be_spoilt) {
+    Pty p; std::vector<uint8_t> got; size_t room = 7;
+    p.t.set_io_for_test(nullptr, [&](int, void* b, size_t n) -> long {
+        if (room == 0) { errno = EAGAIN; return -1; }
+        const size_t k = std::min(n, room); room -= k; got.insert(got.end(), static_cast<uint8_t*>(b), static_cast<uint8_t*>(b) + k); return long(k); });
+    const uint64_t c = p.t.connection();
+    CHECK(p.put(1) == Put::BEGUN); CHECK(p.t.resume(c) == Put::FULL); CHECK(p.put(2) == Put::FULL);       // not into the first
+    p.t.spoil(c); room = 100;
+    CHECK(p.put(2) == Put::FULL); CHECK(p.t.resume(c) == Put::DONE); CHECK(p.put(2) == Put::DONE);
+    CHECK_EQ(got.size(), size_t(40)); CHECK_EQ(int(got[18]), 1); CHECK(got[19] != 1 && got[19] != 0xFD && got[19] != 0xFE); CHECK_EQ(int(got[20]), 2);
+    for (int v : {0x02, 0x03, 0xFD, 0xFE, 0x57, 0x56}) {               // the last byte is never a frame start
+        got.clear(); room = 1; std::vector<uint8_t> f(5, uint8_t(v)); p.t.put(c, f.data(), 5); p.t.spoil(c); room = 9; p.t.resume(c);
+        CHECK(got.size() == 5 && got[4] != v && got[4] != 0xFD && got[4] != 0xFE);
+    }
 }
 
-TEST(outbox_expiry_and_connections) {
-    Pty p; p.busy = true;
-    p.put(Out::MOTION, 2, 1, 20, 100); p.put(Out::CONTROL, 3, 2, 20, 200); p.put(Out::CONTROL, 4, 3);
-    p.busy = false; p.t.flush(200); CHECK(p.order() == std::vector<int>({3}));
-    const uint64_t old = p.t.connection(); uint8_t f[4] = {};
+TEST(put_writes_only_to_the_connection_it_means) {
+    Pty p; const uint64_t old = p.t.connection(); uint8_t f[4] = {};
     CHECK(old > 0); p.t.close(); CHECK_EQ(p.t.connection(), uint64_t(0));
-    CHECK(!p.t.send(old, Out::STOP, 1, f, 4, 0, kNever)); CHECK(!p.t.send(0, Out::STOP, 1, f, 4, 0, kNever));
+    CHECK(p.t.put(old, f, 4) == Put::GONE); CHECK(p.t.put(0, f, 4) == Put::GONE);
     CHECK(p.t.open(std::string("serial:") + p.name)); CHECK(p.t.connection() != old);
-    CHECK(!p.t.send(old, Out::STOP, 1, f, 4, 0, kNever)); CHECK(p.t.send(p.t.connection(), Out::STOP, 1, f, 4, 0, kNever));
+    CHECK(p.t.put(old, f, 4) == Put::GONE); CHECK(p.t.resume(old) == Put::GONE); CHECK(p.t.put(p.t.connection(), f, 4) == Put::DONE);
+}
+
+TEST(put_says_what_became_of_a_frame) {
+    Pty p; int e = EMSGSIZE; p.t.set_io_for_test(nullptr, [&](int, void*, size_t) -> long { errno = e; return -1; });
+    CHECK(p.put(1) == Put::REFUSED); CHECK_EQ(p.t.refused(), uint64_t(1)); CHECK(p.t.is_open());
+    e = EIO; CHECK(p.put(1) == Put::GONE); CHECK(!p.t.is_open());
+    Transport u; CHECK(u.open("udp:" + std::to_string(free_udp_port()))); uint8_t f[4] = {};
+    CHECK(u.put(u.connection(), f, 4) == Put::REFUSED);                // nobody to send it to
 }
 
 TEST(serial_termios_restored_on_close) {
