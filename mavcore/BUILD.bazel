@@ -1,0 +1,25 @@
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "mavcore",
+    srcs = ["terminator.cc", "transport.cc"],
+    hdrs = ["terminator.hh", "transport.hh"],
+    copts = ["-std=c++17", "-Wall", "-Wextra"],
+    deps = ["//mavproto"],
+)
+
+cc_test(
+    name = "terminator_test",
+    srcs = ["terminator_test.cc", "//:test/check.hh"],
+    copts = ["-std=c++17", "-Wall", "-Wextra"],
+    deps = [":mavcore"],
+)
+
+cc_test(
+    name = "transport_test",
+    srcs = ["transport_test.cc", "//:test/check.hh"],
+    copts = ["-std=c++17", "-Wall", "-Wextra"],
+    deps = [":mavcore"],
+)
