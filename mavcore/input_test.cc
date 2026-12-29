@@ -74,14 +74,22 @@ TEST(a_receiver_that_goes_away_is_missed_and_none_at_all_is_not) {
 }
 
 TEST(reports_expire_although_the_link_is_quiet) {
-    Bench b; b.active(); b.at(1100); b.rc(); b.ekf(); b.cmd(0.5f, 2); b.tick();
+    Bench b; b.active(); b.at(1100); b.rc(); b.ekf(); b.att(); b.cmd(0.5f, 2); b.tick();
     for (uint64_t s = 1110; s <= 2700; s += 10) {
-        b.at(s); if (s == 2000) b.hb(GUIDED, true);
-        if (s % 100 == 0) { b.cmd(0.5f, uint32_t(s)); b.att(); }
+        b.at(s); if (s == 2000) { b.hb(GUIDED, true); b.att(); }
+        if (s % 100 == 0) b.cmd(0.5f, uint32_t(s));
         const size_t n = b.sps().size(); b.tick();
         if (s > 2600) { CHECK(b.t.drive() == Drive::IDLE); CHECK_EQ(b.moving(n), 0); } else CHECK(b.t.drive() == Drive::ACTIVE);
     }
     CHECK_EQ(b.count(Ev::DATA_STALE), 1); CHECK(b.cmds(176, float(HOLD)) >= 1);
+    for (bool rc : {false, true}) {                                // each of the two by itself
+        Bench c; c.active(); c.at(1100); c.rc(); c.ekf(); c.cmd(0.5f, 2); c.tick();
+        for (uint64_t s = 1110; s <= 2700; s += 10) {
+            c.at(s); if (s % 100 == 0) { c.cmd(0.5f, uint32_t(s)); c.att(); if (rc) c.rc(); else c.ekf(); }
+            c.tick(); CHECK(c.t.drive() == (s > 2600 ? Drive::IDLE : Drive::ACTIVE));
+        }
+        CHECK_EQ(c.count(Ev::DATA_STALE), 1);
+    }
 }
 
 // ---- 6. requests and their answers ----------------------------------------------------------------------------

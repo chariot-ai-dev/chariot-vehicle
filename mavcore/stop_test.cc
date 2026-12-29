@@ -604,6 +604,8 @@ TEST(a_person_in_manual_answers_a_hold_but_no_forced_disarm) {
     for (uint64_t s = 1110; s <= 4000; s += 10) { b.at(s); if (s == 2500) b.reopen(); if (s % 50 == 0 && s != 2500) b.good(MANUAL); b.tick(); }
     CHECK_EQ(b.cmds(176, float(HOLD)), 1); CHECK_EQ(b.cmds(400, 21196.0f), 3); CHECK(!b.t.estop_confirmed()); CHECK(b.t.release(b.now) == Refuse::ESTOP);
     // not even if the disarm was accepted
+    Bench k; k.active(); k.got.clear(); k.at(1060); k.t.estop(k.now); k.at(1070); k.ack(400); k.at(1100); k.hb(MANUAL, true); k.tick();
+    CHECK(k.t.health(k.now).stops & 1u); for (uint64_t s = 1110; s <= 3000; s += 10) { k.at(s); k.tick(); } CHECK(k.cmds(400, 21196.0f) >= 2);
     b.at(4010); b.ack(400); b.at(4050); b.hb(MANUAL, true); b.tick(); CHECK(b.t.health(b.now).stops & 1u); CHECK(!b.t.estop_confirmed());
     // back in GUIDED it is nobody's choice any more
     b.got.clear(); b.at(4100); b.hb(GUIDED, true); b.tick(); CHECK(b.cmds(176, float(HOLD)) == 1);
@@ -1107,6 +1109,8 @@ TEST(a_guided_that_takes_effect_after_a_takeover_is_undone) {
         // done, and it is not looked for without end: a later GUIDED is somebody's choice
         b.got.clear(); b.at(4700); b.hb(GUIDED, true); b.tick(); CHECK_EQ(b.cmds(176, float(HOLD)), 0);
     }
+    // refused, and yet it is there: a refusal names only the command
+    Bench r; r.engaging(); r.at(1030); r.hb(GUIDED, true); r.at(1040); r.ack(176, 4); r.at(1500); r.hb(GUIDED, true); r.tick(); CHECK_EQ(r.cmds(176, float(HOLD)), 1);
     // one that never left has nothing to undo
     Bench n; n.up(); n.blocked = true; n.at(1010); CHECK(n.t.engage(n.now) == Refuse::OK); n.tick(); n.at(1020); n.hb(MANUAL, true); n.blocked = false; n.at(1500); n.hb(GUIDED, true); n.tick();
     CHECK_EQ(n.cmds(176), 0);
