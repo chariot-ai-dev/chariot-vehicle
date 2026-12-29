@@ -720,6 +720,213 @@ TEST(a_hold_without_effect_is_asked_for_without_end) {
     }
 }
 
+// ---- 7. every single write is decided (the third review's traces) ----------------------------------------------
+
+TEST(the_rest_of_a_frame_waits_for_what_is_unread) {
+    for (long cut : {1L, 40L, 64L}) {
+        Bench b; b.active(); b.at(1100); bool once = false;
+        b.on_write = [&] { if (!once) { once = true; b.piece = cut; b.arrives([&] { b.rc(1800); }); } };
+        b.tick(); CHECK(once); CHECK(b.t.drive() == Drive::YIELDED); CHECK_EQ(b.moving(), 0); CHECK(starts(order(b), "HZ"));
+        CHECK_EQ(b.rx.stats().crc_errors, uint64_t(1));            // it ended, and with a wrong checksum
+        // nothing that forbids it: it goes on after that, whole
+        Bench g; g.active(); g.at(1100); once = false;
+        g.on_write = [&] { if (!once) { once = true; g.piece = cut; g.arrives([&] { g.good(GUIDED); }); } };
+        g.tick(); CHECK_EQ(g.moving(), 1); CHECK_EQ(g.rx.stats().crc_errors, uint64_t(0));
+    }
+    for (bool engage : {false, true}) for (long cut : {4L, 43L}) {
+        Bench b; b.up(engage); b.got.clear(); b.at(1010); CHECK((engage ? b.t.engage(b.now) : b.t.arm(b.now)) == Refuse::OK); bool once = false;
+        b.on_write = [&] { if (!once) { once = true; b.piece = cut; b.arrives([&] { b.rc(1800); }); } };
+        b.at(1020); b.tick(); CHECK(once); CHECK_EQ(b.cmds(400, 0), 0); CHECK_EQ(b.cmds(176, float(GUIDED)), 0);
+        CHECK_EQ(b.count(Ev::WITHDRAWN), 1); if (!engage) CHECK_EQ(b.reason(Ev::WITHDRAWN), int(Refuse::STICKS)); CHECK_EQ(b.rx.stats().crc_errors, uint64_t(1));
+    }
+}
+
+TEST(input_without_end_does_not_hold_a_stop_back) {
+    for (long cut : {1L, 9L, 43L}) {
+        // something has always just been read, and the channel takes a stop in pieces
+        Bench b; b.active(); b.got.clear(); b.at(1060); b.on_try = [&] { b.arrives([&] { b.rc(); }); };
+        b.piece = cut; b.every = true; b.t.estop(b.now); CHECK(order(b) == "FHZ");
+        // it is behind the first part of a frame that is still right: that one ends without waiting
+        Bench c; c.up(); c.got.clear(); c.at(1990); c.good(HOLD); c.at(2000); c.short_left = std::min(cut, 20L); c.tick(); CHECK(c.got.empty());
+        c.short_left = -1; c.on_try = [&] { c.arrives([&] { c.rc(); }); }; c.arrives([&] { c.rc(); });
+        c.at(2010); c.t.estop(c.now); CHECK(order(c) == "hFHZ"); CHECK_EQ(c.rx.stats().crc_errors, uint64_t(0));
+        // or behind motion, which ends at once and is not valid
+        Bench d; d.active(); d.at(1100); d.short_left = cut; d.tick(); d.got.clear();
+        d.short_left = -1; d.on_try = [&] { d.arrives([&] { d.rc(); }); }; d.arrives([&] { d.rc(); });
+        d.at(1110); d.t.disengage(d.now); CHECK(order(d) == "HZ"); CHECK_EQ(d.rx.stats().crc_errors, uint64_t(1));
+    }
+}
+
+TEST(an_interrupted_write_is_decided_anew) {
+    // the first attempt is interrupted, and the interruption takes long (1100 to 1500, the command is of 1020)
+    for (long part : {0L, 30L}) {
+        Bench b; b.active(); b.at(1100); int tries = 0;
+        if (part) { b.short_left = part; b.tick(); b.short_left = -1; }
+        b.on_try = [&] { if (tries++ == 0) { b.intr = 1; b.now = 1500; } };
+        b.tick(); CHECK(tries >= 2); CHECK_EQ(b.moving(), 0); CHECK_EQ(too_old(b), 0); CHECK(b.t.drive() == Drive::IDLE); CHECK(starts(order(b), "HZ"));
+        // or something has been read meanwhile
+        Bench c; c.active(); c.at(1100); tries = 0;
+        if (part) { c.short_left = part; c.tick(); c.short_left = -1; }
+        c.on_try = [&] { if (tries++ == 0) { c.intr = 1; c.arrives([&] { c.rc(1800); }); } };
+        c.tick(); CHECK_EQ(c.moving(), 0); CHECK(c.t.drive() == Drive::YIELDED); CHECK(starts(order(c), "HZ"));
+    }
+    // a stop is written again at once, and an interruption without end is no endless loop
+    Bench s; s.active(); s.got.clear(); s.at(1060); s.intr = 5; s.t.estop(s.now); CHECK(order(s) == "FHZ");
+    Bench e; e.active(); e.got.clear(); e.at(1060); e.intr = 100000; e.t.estop(e.now); CHECK(e.got.empty());
+    e.intr = 0; e.at(1070); e.tick(); CHECK(starts(order(e), "FHZ"));
+}
+
+TEST(no_time_passes_unnoticed_before_a_write) {
+    // the thread loses the processor for 90 ms, wherever it looks at the clock: the command (of 1020) is then too old
+    int late = 0;
+    for (int at = 1; at <= 20; ++at) for (long part : {0L, 30L}) {
+        Bench b; b.active(); for (uint64_t s = 1060; s <= 1300; s += 10) { b.at(s); if (s % 50 == 0) b.good(GUIDED); if (s < 1300) b.tick(); }
+        b.got.clear(); if (part) { b.short_left = part; b.tick(); b.short_left = -1; }
+        int reads = 0; b.on_clock = [&] { if (++reads == at) { b.now += 90; ++late; } };
+        b.at(1310); b.tick(); CHECK_EQ(too_old(b), 0);
+    }
+    CHECK(late >= 6);
+}
+
+TEST(the_rest_of_a_stop_is_not_sent_into_silence_either) {
+    auto silent = [](Bench& b, uint64_t end) { b.short_left = 0; for (uint64_t s = b.now + 10; s <= end; s += 10) { b.at(s); b.tick(); } b.short_left = -1; };
+    for (long cut : {9L, 43L}) {
+        Bench b; b.active(); b.got.clear(); b.at(1060); b.short_left = cut; b.t.disengage(b.now); silent(b, 11100);
+        b.at(11110); b.tick(); CHECK(order(b).find('H') == std::string::npos); CHECK(order(b).find('Z') == std::string::npos);
+        CHECK_EQ(b.rx.stats().crc_errors, uint64_t(1)); CHECK_EQ(b.t.health(b.now).stops, 2u);
+        b.at(11200); b.hb(GUIDED, true); CHECK_EQ(b.cmds(176, float(HOLD)), 1);                // it stands: heard again, it goes out
+        Bench c; c.active(); c.got.clear(); c.at(1060); c.short_left = cut; c.t.disengage(c.now); silent(c, 11040);
+        c.at(11049); c.tick(); CHECK_EQ(c.cmds(176, float(HOLD)), 1);                          // 9999 ms after the heartbeat
+        // a forced disarm is never given up unsent, and half of it is unsent
+        Bench f; f.active(); f.got.clear(); f.at(1060); f.short_left = cut; f.t.estop(f.now); silent(f, 11100);
+        f.at(11110); f.tick(); CHECK(starts(order(f), "F")); CHECK_EQ(f.rx.stats().crc_errors, uint64_t(0)); CHECK_EQ(f.cmds(176), 0);
+    }
+}
+
+TEST(the_rest_of_a_zero_is_judged_too) {
+    for (int why = 0; why < 3; ++why) for (long cut : {2L, 20L, 40L}) {
+        Bench b; b.active(); b.got.clear(); b.at(1060); b.short_left = 44 + cut; b.t.disengage(b.now); CHECK(order(b) == "H");
+        b.got.clear(); b.short_left = 0;
+        if (why == 0) { b.at(1159); b.short_left = -1; b.tick(); CHECK(starts(order(b), "Z")); CHECK_EQ(check::nth(b.sps(), 0).date, 1060u); continue; }       // still right
+        if (why == 1) { b.at(1160); b.short_left = -1; b.tick(); CHECK_EQ(int(b.sps().size()), 1); CHECK_EQ(check::nth(b.sps(), 0).date, 1160u); }    // too old: a new one
+        if (why == 2) { b.at(1100); b.hb(HOLD, true); b.short_left = -1; b.tick(); CHECK_EQ(int(b.sps().size()), 0); CHECK_EQ(b.t.health(b.now).stops, 0u); }   // HOLD is shown
+        CHECK_EQ(b.rx.stats().crc_errors, uint64_t(1));
+    }
+}
+
+TEST(a_call_from_a_callback_does_not_renew_what_has_passed) {
+    // the command is of 1050; the callback of an ACK that was handled at 1349 brings the next one at 1350
+    for (int what = 0; what < 3; ++what) for (uint64_t at : {uint64_t(1349), uint64_t(1350), uint64_t(1500)}) {
+        Bench b; b.active(); b.cmd(0.5f, 2);
+        for (uint64_t s = 1060; s <= 1300; s += 10) { b.at(s); if (s % 50 == 0) b.good(GUIDED); b.tick(); }
+        CHECK(b.t.drive() == Drive::ACTIVE); b.got.clear(); bool once = false;
+        b.on_event = [&](const Event& e) {
+            if (e.kind != Ev::ACK || once) return;
+            once = true; b.now = at;
+            if (what == 1) b.t.tick(b.now);
+            if (what == 2) { b.batching = true; b.good(GUIDED); b.batching = false; b.t.on_bytes(b.batch.data(), b.batch.size(), b.now); b.batch.clear(); }
+            b.cmd(0.5f, 3);
+        };
+        b.at(1348); b.ack(511, 2); CHECK(once);
+        b.at(std::max<uint64_t>(b.now, 1350)); b.tick(); b.at(b.now + 50); b.tick();
+        CHECK(b.t.drive() == (at < 1350 ? Drive::ACTIVE : Drive::IDLE)); CHECK_EQ(b.moving() > 0, at < 1350);
+        if (at >= 1350) CHECK(starts(order(b), "HZ"));
+    }
+}
+
+TEST(a_command_that_waited_does_not_renew_what_has_passed) {
+    // the control thread took the time, and lost the processor before it handed the command over
+    for (uint64_t real : {uint64_t(1349), uint64_t(1350)}) for (bool ackermann : {false, true}) {
+        Config k; k.accept_ackermann = true;
+        Bench b(k); b.active(); if (!ackermann) b.cmd(0.5f, 2);
+        if (ackermann) { b.t.disengage(b.now); b.hb(HOLD, true); b.at(1051); b.good(HOLD); CHECK(b.t.engage(b.now) == Refuse::OK); b.tick(); b.ack(176); b.at(1052); b.hb(GUIDED, true); b.tick();
+            CHECK(b.t.drive() == Drive::ACTIVE); b.t.set_cmd(SteerCmd{0.5f, 0, 0, 1050 + 2, 2}, b.now); }
+        const uint64_t late = ackermann ? 2 : 0;
+        for (uint64_t s = 1060; s <= 1300; s += 10) { b.at(s); if (s % 50 == 0) b.good(GUIDED); b.tick(); }
+        CHECK(b.t.drive() == Drive::ACTIVE); b.got.clear(); b.at(real + late);
+        if (ackermann) b.t.set_cmd(SteerCmd{0.5f, 0, 0, 1349, 3}, 1349); else b.t.set_cmd(TwistCmd{0.5f, 0, 1349, 3}, 1349);
+        CHECK(b.t.drive() == (real < 1350 ? Drive::ACTIVE : Drive::IDLE));
+    }
+}
+
+TEST(an_ack_from_before_a_hold_left_is_not_its_answer) {
+    // MANUAL was asked for and is acknowledged at 1105; HOLD leaves at 1110 and gets lost; only then the ACK is handled
+    for (uint64_t read : {uint64_t(1105), uint64_t(1115)}) {
+        Bench b; b.up(); b.at(1100); b.hb(MANUAL, true); b.tick(); b.at(1101); CHECK(b.t.set_mode(MANUAL, b.now) == Refuse::OK); b.tick(); b.got.clear();
+        b.at(1110); CHECK(b.t.set_mode(HOLD, b.now) == Refuse::OK); CHECK_EQ(b.cmds(176, float(HOLD)), 1);
+        b.at(read); b.arrives([&] { b.ack(176); }); b.at(1120); b.tick();
+        b.at(1200); b.hb(MANUAL, true); CHECK_EQ(b.t.health(b.now).stops, read == 1105 ? 2u : 0u);
+    }
+    // nor is one an answer to a GUIDED that left after it was read
+    Bench c; c.up(); c.at(1010); CHECK(c.t.engage(c.now) == Refuse::OK); c.tick(); c.at(1005); c.arrives([&] { c.ack(176); });
+    c.at(1020); c.hb(GUIDED, true); c.tick(); CHECK(c.t.drive() == Drive::ENGAGING); c.at(1030); c.ack(176); c.tick(); CHECK(c.t.drive() == Drive::ACTIVE);
+}
+
+TEST(what_left_on_the_old_connection_proves_nothing_on_the_new_one) {
+    Bench b; b.active(); b.got.clear(); b.at(1060); b.t.estop(b.now); CHECK(starts(order(b), "FHZ"));
+    b.reopen(); b.blocked = true; b.got.clear(); b.at(1070); b.hb(HOLD, false); b.tick();
+    CHECK(!b.t.estop_confirmed()); CHECK_EQ(b.t.health(b.now).stops, 3u); b.at(1080); CHECK(b.t.release(b.now) == Refuse::ESTOP); CHECK(b.got.empty());
+    b.blocked = false; b.at(1090); b.tick(); CHECK(starts(order(b), "FHZ")); CHECK(b.t.release(b.now) == Refuse::ESTOP);
+    b.at(1100); b.hb(HOLD, false); CHECK(b.t.estop_confirmed()); CHECK(b.t.release(b.now) == Refuse::OK);
+    // the same for a HOLD and an ordinary disarm
+    for (bool disarm : {false, true}) {
+        Bench c; c.up(); c.got.clear(); c.at(1060); if (disarm) c.t.disarm(c.now); else c.t.set_mode(HOLD, c.now); CHECK(!c.got.empty());
+        c.reopen(); c.blocked = true; c.got.clear(); c.at(1070); c.hb(HOLD, false); c.tick(); CHECK(c.t.health(c.now).stops != 0u);
+        c.blocked = false; c.at(1080); c.tick(); CHECK(starts(order(c), disarm ? "D" : "H")); c.at(1090); c.hb(HOLD, false); CHECK_EQ(c.t.health(c.now).stops, 0u);
+    }
+    // nor is the forced disarm given up on a connection on which it has not left
+    Bench d; d.active(); d.at(1060); d.t.estop(d.now); for (uint64_t s = 1070; s <= 15000; s += 10) { d.at(s); d.tick(); }
+    d.got.clear(); d.reopen(); for (uint64_t s = 15010; s <= 40000; s += 10) { d.at(s); d.tick(); }
+    CHECK_EQ(d.cmds(400, 21196.0f), 11); CHECK_EQ(d.cmds(176), 0);
+}
+
+TEST(a_manual_from_before_the_request_does_not_answer_it) {
+    const uint32_t from_drive = 6u;                                // HOLD and disarm
+    {
+        Bench b; b.active(); b.got.clear(); b.blocked = true; b.at(1055); b.arrives([&] { b.hb(MANUAL, true); });
+        b.at(1060); b.t.disarm(b.now); CHECK_EQ(b.t.health(b.now).stops, from_drive);
+        b.at(1070); b.tick(); CHECK_EQ(b.t.health(b.now).stops, from_drive); b.blocked = false; b.at(1080); b.tick();
+        CHECK(starts(order(b), "HD")); for (auto& g : b.got) CHECK(!is_disarm(g, true));
+        // the passenger keeps the chair, or takes it again: nothing goes on after that, and nothing is ever forced
+        for (uint64_t s = 1090; s <= 6000; s += 10) { b.at(s); if (s % 100 == 0) b.good(MANUAL); b.tick(); }
+        CHECK_EQ(b.t.health(b.now).stops, 0u); CHECK_EQ(b.cmds(176, float(HOLD)), 1); CHECK_EQ(b.cmds(400, 0), 1); CHECK_EQ(b.cmds(400, 21196.0f), 0);
+    }
+    // read in the same millisecond: it may have been before. One millisecond later it was after
+    for (uint64_t read : {uint64_t(1060), uint64_t(1061)}) {
+        Bench b; b.active(); b.blocked = true; b.at(1060); b.t.disarm(b.now); b.at(read); b.arrives([&] { b.hb(MANUAL, true); });
+        b.at(1070); b.tick(); CHECK_EQ(b.t.health(b.now).stops, read == 1060 ? from_drive : 0u);
+    }
+    // a HOLD asked for in a mode that was MANUAL already, only we had not seen it: that MANUAL, seen again, is no answer
+    Bench c; c.up(); c.got.clear(); c.blocked = true; c.at(1055); c.arrives([&] { c.hb(MANUAL, true); }); c.at(1060); CHECK(c.t.set_mode(HOLD, c.now) == Refuse::OK);
+    c.at(1100); c.hb(MANUAL, true); c.tick(); CHECK_EQ(c.t.health(c.now).stops, 2u); c.blocked = false; c.at(1110); c.tick(); CHECK_EQ(c.cmds(176, float(HOLD)), 1);
+}
+
+TEST(sticks_and_then_manual_in_one_report_leave_the_person_the_chair) {
+    // what the connector noticed itself in these bytes is older than the rest of them
+    for (bool late : {false, true}) {
+        Bench b; b.active(); b.got.clear(); b.at(1100); b.arrives([&] { b.rc(1800); b.hb(MANUAL, true); });
+        if (late) { b.at(1120); b.t.poll(b.now); }                 // handled late, after the clock was looked at
+        b.tick(); CHECK(b.t.drive() == Drive::YIELDED); CHECK_EQ(b.cmds(176), 0); CHECK_EQ(b.cmds(400), 0); CHECK_EQ(b.t.health(b.now).stops, 0u);
+    }
+    // the bytes that end a pause: the gap was before them
+    Bench c; c.active(); c.got.clear(); c.at(1400); c.good(MANUAL); c.tick(); CHECK_EQ(c.cmds(176), 0); CHECK_EQ(c.t.health(c.now).stops, 0u);
+}
+
+TEST(an_answer_from_before_the_request_is_none) {
+    // an arm without an ACK, and a report "armed" that was read before it had left
+    Bench b; b.up(false); b.at(1010); CHECK(b.t.arm(b.now) == Refuse::OK); b.tick(); CHECK_EQ(b.cmds(400), 1);
+    b.at(1005); b.arrives([&] { b.hb(HOLD, true); }); b.at(1020); b.tick(); for (uint64_t s = 1030; s <= 1600; s += 10) { b.at(s); b.tick(); }
+    int said = 0; for (auto& e : b.evs) said += e.kind == Ev::ACK_TIMEOUT && e.code == 400; CHECK_EQ(said, 1);
+}
+
+TEST(a_mode_that_waits_does_not_follow_a_stop) {
+    // an engage ends unanswered, MANUAL is asked for and waits, and then our GUIDED comes through after all: HOLD
+    Bench b; b.engaging(); for (uint64_t s = 1020; s <= 4100; s += 10) { b.at(s); if (s % 50 == 0) b.good(HOLD); b.tick(); }
+    CHECK(b.t.drive() == Drive::IDLE); b.got.clear(); b.blocked = true; b.at(4110); CHECK(b.t.set_mode(MANUAL, b.now) == Refuse::OK); b.tick();
+    b.at(4120); b.hb(GUIDED, true); b.blocked = false; b.at(4130); b.tick(); b.at(4140); b.tick();
+    CHECK_EQ(b.cmds(176, float(HOLD)), 1); CHECK_EQ(b.cmds(176, float(MANUAL)), 0); CHECK_EQ(b.reason(Ev::WITHDRAWN), int(Refuse::STOPPING));
+}
+
 // The autopilot's MAVLink parser as the C library has it: it takes as many bytes as the header says, whatever they are,
 // and loses all of them if the checksum is wrong. It does not know that Linux has reopened the device.
 struct Plain {

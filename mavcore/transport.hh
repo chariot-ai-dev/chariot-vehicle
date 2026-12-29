@@ -50,7 +50,7 @@ public:
     // Bytes read (> 0), 0 on timeout, -1 on error or end of stream (the transport is closed).
     int  read(uint8_t* buf, size_t n, int timeout_ms);
     uint64_t connection() const { return conn_.load(); }      // the open connection's number (> 0), 0: closed
-    // On connection `conn` only.
+    // On connection `conn` only, and one system call at most.
     Put put(uint64_t conn, const uint8_t* buf, size_t n);
     Put resume(uint64_t conn);                       // DONE: nothing is half out
     void spoil(uint64_t conn);                       // its last byte, half of the checksum, is made wrong

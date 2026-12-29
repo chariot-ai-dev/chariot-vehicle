@@ -94,3 +94,17 @@ Rule 14. The cases are in `mavcore/transport_test.cc`, `mavproto/frame_test.cc`,
 | A MAVLink 2 frame with an empty payload was taken | It is none | MAVLink never cuts the first byte | `an_empty_payload_is_no_mavlink_2_frame` |
 | `seq_gaps` followed the first sender heard; a repeated number counted as 255 lost | The autopilot's sequence; repeats, late numbers and restarts are counted apart | The number was no measure of the link | `sequence_gaps_counted`, `the_sequence_is_the_expected_sources` |
 | The same sample again made position and attitude fresh | It does not | An arrival is no new measurement | `the_same_sample_again_does_not_get_younger` |
+
+### 2026-12-29: every write is decided
+
+Rules 1, 8, 9 and 12. The cases are in `mavcore/stop_test.cc` and `mavcore/transport_test.cc`. No older case changed.
+
+| Before | Now | Reason | Tests |
+|---|---|---|---|
+| The rest of a half-sent frame left without a look at what had been received | It is judged like a new frame. A stop, and what is in its way, does not wait for input | A valid setpoint or arm left after a takeover | `the_rest_of_a_frame_waits_for_what_is_unread`, `input_without_end_does_not_hold_a_stop_back` |
+| An interrupted write was repeated at once | It returns, and is decided anew. A datagram too; a full UDP socket is no refusal any more | The interruption may have taken long | `an_interrupted_write_is_decided_anew`, `an_interrupted_write_is_not_tried_again_by_itself`, `no_time_passes_unnoticed_before_a_write` |
+| The rest of a HOLD left after the 10 s without a heartbeat, the rest of a zero at any age | Both end with a wrong checksum. The forced disarm still leaves: half of one is unsent | A late HOLD takes MANUAL from the passenger | `the_rest_of_a_stop_is_not_sent_into_silence_either`, `the_rest_of_a_zero_is_judged_too` |
+| A call from an event callback was not checked for a gap, and one that came late could hide it | Every entry checks first; a command also by the clock of now | The command after the gap is no reason to drive on | `a_call_from_a_callback_does_not_renew_what_has_passed`, `a_command_that_waited_does_not_renew_what_has_passed` |
+| That a stop had left once counted on the next connection too | It must leave on the present one. So the 10 s of a forced disarm begin anew as well | The new connection had not carried it | `what_left_on_the_old_connection_proves_nothing_on_the_new_one` |
+| A MANUAL read before the stop was asked for answered it. ACKs and reports from before a request had left counted for it | Only what was read after it | Old reports wait in the queue | `a_manual_from_before_the_request_does_not_answer_it`, `sticks_and_then_manual_in_one_report_leave_the_person_the_chair`, `an_ack_from_before_a_hold_left_is_not_its_answer`, `an_answer_from_before_the_request_is_none` |
+| A mode that waited for the channel could follow a HOLD that was asked for later | It is withdrawn (`STOPPING`) | Nothing opposite follows a stop | `a_mode_that_waits_does_not_follow_a_stop` |

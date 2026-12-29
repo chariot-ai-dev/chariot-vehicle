@@ -23,6 +23,8 @@ bool fail(std::string* err, const std::string& what) {
     return false;
 }
 
+bool no_room(int e) { return e == EAGAIN || e == EWOULDBLOCK || e == ENOBUFS || e == ENOMEM; }
+
 speed_t baud_const(long b) {
     switch (b) {
         case 9600: return B9600; case 19200: return B19200; case 38400: return B38400;
@@ -203,6 +205,7 @@ long Transport::sys_write(int fd, const uint8_t* b, size_t n) {
     while (n > m && !max_write_.compare_exchange_weak(m, n)) {}
     long k;
     if (wr_) k = wr_(fd, const_cast<uint8_t*>(b), n);
+    else if (udp_) k = long(::sendto(fd, b, n, MSG_NOSIGNAL, reinterpret_cast<sockaddr*>(&peer_), sizeof(peer_)));
     else k = serial_ ? long(::write(fd, b, n)) : long(::send(fd, b, n, MSG_NOSIGNAL));
     const int e = errno;
     if (trace_) trace_("wr", b, k, e);
@@ -230,11 +233,15 @@ void Transport::spoil(uint64_t conn) {
 Put Transport::put_locked(const uint8_t* buf, size_t n) {
     if (fd_.load() < 0) return Put::GONE;
     if (off_ > 0) return Put::FULL;                        // the one before must end first
-    if (udp_) {
-        const bool ok = have_peer_ && ::sendto(fd_.load(), buf, n, MSG_NOSIGNAL, reinterpret_cast<sockaddr*>(&peer_),
-                                               sizeof(peer_)) == static_cast<ssize_t>(n);
-        refused_ += have_peer_ && !ok;
-        return ok ? Put::DONE : Put::REFUSED;
+    if (udp_) {                                            // a datagram leaves whole or not at all, and no error ends the link
+        if (!have_peer_) return Put::REFUSED;
+        full_ = false;
+        const long k = sys_write(fd_.load(), buf, n);
+        if (k == long(n)) return Put::DONE;
+        if (k < 0 && errno == EINTR) return Put::AGAIN;
+        if (k < 0 && no_room(errno)) { full_ = true; return Put::FULL; }
+        ++refused_;
+        return Put::REFUSED;
     }
     cur_.assign(buf, buf + n);
     return resume_locked();
@@ -246,15 +253,18 @@ Put Transport::resume_locked() {
     if (fd < 0) return Put::GONE;
     if (cur_.empty()) return Put::DONE;
     full_ = false;
-    long k;
-    do k = sys_write(fd, cur_.data() + off_, cur_.size() - off_); while (k < 0 && errno == EINTR);
+    const long k = sys_write(fd, cur_.data() + off_, cur_.size() - off_);
     if (k > 0) {
         off_ += size_t(k);
         if (off_ < cur_.size()) return Put::BEGUN;         // a short write: the rest of THIS frame next
         cur_.clear(); off_ = 0;
         return Put::DONE;
     }
-    if (k == 0 || errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS || errno == ENOMEM) {
+    if (k < 0 && errno == EINTR) {                         // time has passed: whoever decided decides again
+        if (off_ == 0) cur_.clear();
+        return Put::AGAIN;
+    }
+    if (k == 0 || no_room(errno)) {
         if (off_ == 0) cur_.clear();
         full_ = true;
         return Put::FULL;
@@ -290,6 +300,7 @@ void Transport::flush_locked() {
             const std::vector<uint8_t> f = q_.front();
             p = put_locked(f.data(), f.size());
             if (p == Put::GONE || p == Put::FULL) return;
+            if (p == Put::AGAIN) continue;
             q_.pop_front(); q_bytes_ -= f.size();
             continue;
         }

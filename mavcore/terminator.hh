@@ -237,17 +237,19 @@ private:
         uint16_t command; uint32_t key2;      // key2: the message id for SET_MESSAGE_INTERVAL, else 0
         float p1, p2; uint8_t max_tries; uint64_t id; uint64_t asked_ms;
         uint8_t tries = 0; bool sent = false; uint64_t sent_ms = 0;     // sent: completely
-        uint64_t hb_sent = 0;                                           // heartbeats seen when it left
+        uint64_t left_ms = 0;                                           // when it left; sent_ms may be put off
         uint64_t not_before = 0;                                        // the channel refused it: when to try again
     };
     // The stops, in the order in which they leave when more than one has not left yet.
     enum : size_t { kForce, kHold, kDisarm, kStops };
     struct Stop {
         bool want = false, strict = false;    // strict: HOLD itself; else any mode that somebody else has chosen since
+        bool driving = false;                 // HOLD that ends our own drive: the mode it is to end is GUIDED
         uint32_t from = 0;                    // HOLD and disarm: the mode when it was asked for
-        uint64_t since = 0, due = 0, left_ms = 0;                       // left_ms: when it left for the first time
-        bool sent = false; uint64_t sent_ms = 0;                        // it has left completely, last at sent_ms
-        uint32_t tries = 0; uint64_t first_ms = 0;                      // on this connection
+        uint64_t since = 0, due = 0;
+        uint64_t heard_from = 0;                                        // what was read before this is from before it was asked for
+        // on this connection, and forgotten with it: it has left completely, `tries` times, first at first_ms, last at sent_ms
+        uint32_t tries = 0; uint64_t first_ms = 0, sent_ms = 0;
         bool acked = false, shown = false, said = false;                // shown: but not yet together with the others
         bool taken = false;                                             // HOLD: a person drives instead; no new connection asks again
     };
@@ -270,7 +272,10 @@ private:
     // the one writer
     void dispatch(bool all);
     bool next(bool all);               // what leaves now, into out_; false: nothing
-    bool wanted() const;               // out_, half sent: still right?
+    void look();                       // the clock, and what has expired or changed by it
+    enum class Go : uint8_t { YES, WAIT, NO };       // WAIT: what has been received comes first. NO: it is not right any more
+    Go judge();                        // out_, immediately before every write(), its first one or a later one
+    bool wanted() const;               // out_: still right?
     void begun(); void finished(); void refused();
     template <class M> void build(Frame::What what, const M& m);
     void build_command(Frame::What what, uint16_t cmd, float p1, float p2, uint8_t confirmation);
@@ -281,6 +286,7 @@ private:
     bool may_send(size_t i) const;     // a stop that stands, its effect not shown, and not into silence for ever
     bool stop_due() const;
     bool zero_due() const;
+    bool zero_wanted() const;
     void stop_evidence();              // on a heartbeat
     void release_needed();
     void late_stops();                 // unanswered ones become an event, once
@@ -319,6 +325,7 @@ private:
     uint64_t rx_now_ = 0;                  // when the bytes being parsed were read (<= now_)
     uint64_t last_tick_ms_ = 0; bool ticked_ = false;
     bool all_ = false;                     // a tick: everything that is due may leave
+    bool in_bytes_ = false;                // on_bytes(): what is asked for now is older than the rest of these bytes
     int depth_ = 0;                        // entries on the stack (callbacks may call back in)
     std::vector<Event> evq_;
     std::vector<uint8_t> rx_defer_;        // bytes fed from inside a parser callback

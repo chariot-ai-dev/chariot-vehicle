@@ -140,7 +140,8 @@ Terminator::Terminator(Config cfg, Channel& ch, EventFn ev)
 // ---- entry bookkeeping: the monotone clock and the deferred events -------------------------------
 void Terminator::enter(uint64_t now) {
     if (now > now_) now_ = now;
-    if (depth_++ == 0) check_deadlines();              // before the entry's own data
+    ++depth_;
+    check_deadlines();                                 // before the entry's own data, also in a callback: it may have taken long
 }
 void Terminator::leave() {
     if (depth_ > 1) { --depth_; return; }              // called back: the outermost entry goes on
@@ -186,26 +187,41 @@ void Terminator::build_setpoint(Frame::What what, float v, float omega, uint64_t
     out_.v = v; out_.w = omega; out_.expires = now_ + cfg_.setpoint_ttl_ms;
 }
 
+void Terminator::look() {
+    now_ = std::max(now_, ch_->now());
+    check_deadlines(); check_requests();
+}
+
+// Rule 8: this alone lets a write() happen, whatever the frame and whichever piece of it.
+Terminator::Go Terminator::judge() {
+    const bool news = ch_->unread();
+    look();
+    if (out_.spoilt) return Go::YES;                   // it only has to end
+    if (!wanted()) return Go::NO;
+    // What has been received may forbid motion or an arm. It never holds up a stop, nor what is in a stop's way: no
+    // motion, arm or mode is wanted any more while one stands, so that is a harmless rest.
+    return news && !stop_due() ? Go::WAIT : Go::YES;
+}
+
 void Terminator::dispatch(bool all) {
     for (int i = 0; i < 2000; ++i) {                   // bounded; a frame has at most 280 pieces
-        now_ = std::max(now_, ch_->now());
-        check_deadlines(); check_requests();
+        look();
         if (!ch_->current()) return;
-        Put p;
-        if (out_.what != Frame::NONE) {                // half out: it must end, valid only if it is still right
-            if (!out_.spoilt && !wanted()) { ch_->spoil(); out_.spoilt = true; ++withdrawn_; }
-            p = ch_->resume();
-        } else {
-            if (!next(all)) return;
-            if (out_.what > Frame::ZERO && ch_->unread()) { out_.what = Frame::NONE; return; }       // that comes first
-            p = ch_->put(out_.buf, out_.n);
-            if (p == Put::DONE || p == Put::BEGUN) begun();
+        if (out_.what == Frame::NONE && !next(all)) return;
+        const Go go = judge();
+        if (go != Go::YES && !out_begun_) out_.what = Frame::NONE;
+        if (go == Go::WAIT) return;
+        if (go == Go::NO) {
+            if (!out_begun_) continue;                 // time has passed since next(): something else is right now
+            ch_->spoil(); out_.spoilt = true; ++withdrawn_;      // the receiver needs its end, but not a valid one
         }
+        const Put p = out_begun_ ? ch_->resume() : ch_->put(out_.buf, out_.n);
+        if (!out_begun_ && (p == Put::DONE || p == Put::BEGUN)) begun();
         if (p == Put::DONE) finished();
         else if (p == Put::REFUSED) refused();
-        else if (p != Put::BEGUN) {                    // no room, or no connection: decided anew next time
+        else if (p != Put::BEGUN) {                    // interrupted, no room, or no connection: decided anew, now or next time
             if (!out_begun_) out_.what = Frame::NONE;
-            return;
+            if (p != Put::AGAIN) return;
         }
     }
 }
@@ -263,10 +279,11 @@ bool Terminator::next(bool all) {
 
 bool Terminator::wanted() const {
     switch (out_.what) {
-        case Frame::STOP: return stops_[out_.stop].want;
+        case Frame::STOP: return may_send(out_.stop);
+        case Frame::ZERO: return now_ < out_.expires && zero_wanted();
         case Frame::REQUEST: for (const Slot& s : slots_) if (s.id == out_.id) return true; return false;
         case Frame::SETPOINT: return now_ < out_.expires && drive_ == Drive::ACTIVE && out_.id == drive_id_;
-        default: return true;
+        default: return true;                          // a heartbeat says that we are there, and we are
     }
 }
 
@@ -283,15 +300,14 @@ void Terminator::finished() {
     now_ = std::max(now_, ch_->now());                 // it left now, not when it was decided
     if (!out_.spoilt && out_.what == Frame::STOP) {
         Stop& s = stops_[out_.stop];
-        s.sent = true; s.sent_ms = now_; s.acked = false;
+        s.sent_ms = now_; s.acked = false;
         if (s.tries++ == 0) s.first_ms = now_;
-        if (s.left_ms == 0) s.left_ms = now_;
         s.due = now_ + (s.tries < cfg_.ack_tries ? cfg_.ack_timeout_ms : cfg_.stop_slow_ms);
         (out_.stop == kHold ? mode_sent_ : arm_sent_) = true;
     } else if (!out_.spoilt && out_.what == Frame::REQUEST) {
         for (Slot& s : slots_) {
             if (s.id != out_.id) continue;
-            s.sent = true; s.sent_ms = now_; s.hb_sent = vs_.hb_count; ++s.tries;
+            s.sent = true; s.sent_ms = s.left_ms = now_; ++s.tries;
             if (s.command == kCmdArm) arm_sent_ = true;
             if (s.command == kCmdSetMode) mode_sent_ = true;
         }
@@ -316,17 +332,21 @@ void Terminator::require(size_t i) {
     Stop& s = stops_[i];
     if (s.want || (i == kDisarm && stops_[kForce].want)) return;       // it stands already, or a stronger one does
     s = Stop{}; s.want = true; s.since = s.due = now_;
+    // Bytes carry the time they were read. What they make us ask for ourselves comes before the rest of them; what is
+    // asked for from outside comes after everything read by now.
+    s.heard_from = in_feed_ ? rx_now_ : in_bytes_ ? now_ : now_ + 1;
 }
 bool Terminator::stopping() const { return std::any_of(stops_, stops_ + kStops, [](const Stop& s) { return s.want; }); }
 
 // It stands until a heartbeat shows the effect, but it is not sent into silence without end. The controller brakes by
 // itself when the setpoints end, so after a while another HOLD stops nothing any more; but one that still arrives
 // takes MANUAL from a passenger who drives. After stop_unheard_ms without a heartbeat the next one decides. The time
-// of a forced disarm counts from when it first left: nothing else does what it does, so it is never given up unsent.
+// of a forced disarm counts from when it first left on this connection: nothing else does what it does, so it is
+// never given up unsent.
 bool Terminator::may_send(size_t i) const {
     const Stop& s = stops_[i];
     if (!s.want || s.shown) return false;
-    const uint64_t from = i == kForce ? s.left_ms : s.since;
+    const uint64_t from = i == kForce ? s.first_ms : s.since;
     return from == 0 || age(std::max(from, vs_.hb_ms)) < cfg_.stop_unheard_ms;
 }
 
@@ -344,24 +364,30 @@ bool Terminator::stop_waits() const {
 // A zero stops the vehicle at once, HOLD or not. But each one also restarts the time after which the controller
 // brakes by itself: so none any more once HOLD has been out for one retry and nothing shows that it was heard.
 bool Terminator::zero_due() const {
+    return zero_wanted() && !(sp_sent_ && age(last_sp_tx_) < cfg_.setpoint_period_ms);
+}
+bool Terminator::zero_wanted() const {
     const Stop& h = stops_[kHold];
-    if (!h.want || h.shown || (sp_sent_ && age(last_sp_tx_) < cfg_.setpoint_period_ms)) return false;
+    if (!h.want || h.shown) return false;
     return age(h.tries > 0 ? h.first_ms : h.since) < cfg_.ack_timeout_ms;
 }
 
 // Only a heartbeat of this connection that was read after the stop had left says anything about it.
 void Terminator::stop_evidence() {
     if (!ch_->current()) return;
+    for (Stop& s : stops_)                             // the mode when it was asked for was this one, only we did not know yet
+        if (s.want && rx_now_ < s.heard_from && !s.driving) s.from = vs_.mode;
     auto shown = [&](size_t i) {
         const Stop& s = stops_[i];
+        if (!s.want || rx_now_ < s.heard_from) return false;
         // A person has taken the chair: MANUAL, which is also what the controller shows while the joystick drives. The
         // HOLD is answered, left or not. Was the mode MANUAL when it was asked for, only an accepted HOLD in between
         // tells a person's new choice from a HOLD that got lost.
-        if (i == kHold && s.want && vs_.mode == MANUAL && (s.from != MANUAL || s.acked)) return true;
+        if (i == kHold && vs_.mode == MANUAL && (s.from != MANUAL || s.acked)) return true;
         // The same for an ordinary disarm. Asked for in MANUAL it is sent, once: the person who drives keeps the chair.
         // Only a forced one goes on.
-        if (i == kDisarm && s.want && vs_.mode == MANUAL && s.from != MANUAL) return true;
-        if (!s.want || !s.sent || rx_now_ <= s.sent_ms) return false;
+        if (i == kDisarm && vs_.mode == MANUAL && s.from != MANUAL) return true;
+        if (s.tries == 0 || rx_now_ <= s.sent_ms) return false;
         if (i == kDisarm && vs_.mode == MANUAL) return true;
         if (i != kHold) return !vs_.armed;
         // A HOLD that is to end GUIDED is also done if the mode is a third one: someone else chose it, and another
@@ -428,6 +454,8 @@ Refuse Terminator::rc_state() const {
 }
 
 void Terminator::on_bytes(const uint8_t* data, size_t n, uint64_t now) {
+    const bool nested = in_bytes_;
+    in_bytes_ = depth_ == 0 || nested;
     enter(now);
     if (!in_feed_) rx_now_ = std::min(now, now_);
     if (in_feed_) {
@@ -441,6 +469,7 @@ void Terminator::on_bytes(const uint8_t* data, size_t n, uint64_t now) {
         }
         in_feed_ = false;
     }
+    in_bytes_ = nested;
     leave();
 }
 
@@ -475,7 +504,7 @@ void Terminator::disconnected(uint64_t now) {
     hb_sent_ = sp_sent_ = false; hb_not_before_ = 0;     // the new connection hears from us at once
     out_.what = Frame::NONE; out_begun_ = false; arm_sent_ = mode_sent_ = false;
     for (Stop& s : stops_) {                             // and gets every stop that nobody has confirmed
-        s.tries = 0; s.first_ms = 0; s.due = now_; s.acked = s.said = false; s.shown = s.taken;
+        s.tries = 0; s.first_ms = s.sent_ms = 0; s.due = now_; s.acked = s.said = false; s.shown = s.taken;
     }
     leave();
 }
@@ -640,7 +669,7 @@ void Terminator::handle(const mav::Frame& f) {
             const auto m = mav::CommandAck::unpack(f.payload);
             // the answer to someone else's command: ArduPilot addresses it (0: not addressed)
             if ((m.target_system && m.target_system != cfg_.sysid) || (m.target_component && m.target_component != cfg_.compid)) break;
-            auto it = std::find_if(slots_.begin(), slots_.end(), [&](const Slot& x) { return x.command == m.command && x.sent; });
+            auto it = std::find_if(slots_.begin(), slots_.end(), [&](const Slot& x) { return x.command == m.command && x.sent && rx_now_ >= x.left_ms; });
             if (m.result == 5) {                                        // IN_PROGRESS: the answer is still to come
                 if (it != slots_.end() && age(it->asked_ms) < cfg_.engage_timeout_ms) it->sent_ms = now_;
                 break;
@@ -663,7 +692,7 @@ void Terminator::handle(const mav::Frame& f) {
             } else if (m.result == 0) {
                 // a stop is done when a heartbeat shows it, not when an ACK says so: that only puts the retry off
                 Stop& x = m.command == kCmdSetMode ? stops_[kHold] : stops_[stops_[kForce].want ? kForce : kDisarm];
-                if (m.command != kCmdMsgInterval && x.want && x.tries > 0) { x.acked = true; x.due = std::max(x.due, now_ + 1100); }
+                if (m.command != kCmdMsgInterval && x.want && x.tries > 0 && rx_now_ >= x.sent_ms) { x.acked = true; x.due = std::max(x.due, now_ + 1100); }
             }
             if (m.command == kCmdArm || m.command == kCmdSetMode || (m.command == kCmdMsgInterval && m.result != 0))
                 emit(Ev::ACK, m.command, m.result);
@@ -701,7 +730,7 @@ void Terminator::request(uint16_t cmd, float p1, float p2, uint8_t tries, uint32
 
 void Terminator::require_hold(bool strict) {
     Stop& s = stops_[kHold];
-    if (!s.want) { require(kHold); s.from = driving(drive_) ? uint32_t(GUIDED) : vs_.mode; }
+    if (!s.want) { require(kHold); s.driving = driving(drive_); s.from = s.driving ? uint32_t(GUIDED) : vs_.mode; }
     s.strict |= strict;
 }
 
@@ -727,7 +756,7 @@ void Terminator::check_requests() {
         if (s.command == kCmdMsgInterval || s.sent) { ++i; continue; }
         const bool guided_engage = s.command == kCmdSetMode && s.p2 == float(GUIDED) && drive_ == Drive::ENGAGING;
         Refuse r = s.command == kCmdArm ? arm_blocked() : guided_engage ? engage_blocked()
-                   : link_ != Link::UP  ? Refuse::LINK  : Refuse::OK;
+                   : link_ != Link::UP  ? Refuse::LINK  : stopping() ? Refuse::STOPPING : Refuse::OK;
         if (r == Refuse::OK && age(s.asked_ms) >= cfg_.ack_timeout_ms) r = Refuse::BUSY;      // no room in the channel
         if (r == Refuse::OK) { ++i; continue; }
         withdraw(s, r, to_string(r));
@@ -744,7 +773,7 @@ bool Terminator::effect_seen(const Slot& s) const {
         for (const auto& x : streams_) if (x.id == s.key2) return x.seen && x.rx_ms >= s.sent_ms;
         return false;
     }
-    if (vs_.hb_count <= s.hb_sent) return false;
+    if (vs_.hb_ms <= s.left_ms) return false;
     return s.command == kCmdArm ? vs_.armed : vs_.mode == uint32_t(s.p2);
 }
 
@@ -852,14 +881,14 @@ CmdRefuse Terminator::take(int feed, float v, float w, uint64_t ts, uint32_t seq
 }
 
 CmdRefuse Terminator::set_cmd(const TwistCmd& c, uint64_t now) {
-    enter(now);
+    enter(std::max(now, ch_->now()));                                  // a new command must not hide that it comes too late
     const CmdRefuse r = take(0, c.v, c.omega, c.ts_ms, c.seq, CmdRefuse::OK, "drive command");
     leave();
     return r;
 }
 
 CmdRefuse Terminator::set_cmd(const SteerCmd& c, uint64_t now) {
-    enter(now);
+    enter(std::max(now, ch_->now()));
     CmdRefuse form = CmdRefuse::OK; std::string what = "ackermann command";
     if (!cfg_.accept_ackermann) form = CmdRefuse::DISABLED;
     else if (c.path != 0) { form = CmdRefuse::UNSUPPORTED; what += ", path " + std::to_string(c.path); }

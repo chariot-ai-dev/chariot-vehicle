@@ -291,6 +291,23 @@ TEST(put_says_what_became_of_a_frame) {
     CHECK(u.put(u.connection(), f, 4) == Put::REFUSED);                // nobody to send it to
 }
 
+TEST(an_interrupted_write_is_not_tried_again_by_itself) {
+    Pty p; int calls = 0; std::vector<int> say; std::vector<size_t> sizes;       // > 0: bytes taken, < 0: errno
+    auto wr = [&](int, void*, size_t n) -> long { sizes.push_back(n); const int k = say.at(size_t(calls++)); if (k < 0) { errno = -k; return -1; } return std::min<long>(k, long(n)); };
+    p.t.set_io_for_test(nullptr, wr); const uint64_t c = p.t.connection();
+    say = {-EINTR, 7, -EINTR, 100, 100};
+    CHECK(p.put(1) == Put::AGAIN); CHECK_EQ(calls, 1); CHECK(p.t.resume(c) == Put::DONE); CHECK_EQ(calls, 1); CHECK_EQ(p.t.queued(), size_t(0));       // nothing of it is left
+    CHECK(p.put(2) == Put::BEGUN); CHECK(p.t.resume(c) == Put::AGAIN); CHECK_EQ(calls, 3); CHECK_EQ(p.t.queued(), size_t(13));
+    CHECK(p.t.resume(c) == Put::DONE); CHECK_EQ(sizes.back(), size_t(13)); CHECK(p.put(3) == Put::DONE);
+    // the tools' queue loses nothing by it
+    calls = 0; say = {-EINTR, 5, -EINTR, 100}; const std::vector<uint8_t> f(20, 9); CHECK(p.t.write(f.data(), 20)); CHECK_EQ(calls, 4); CHECK_EQ(p.t.queued(), size_t(0));
+    // a datagram: the same, and a full socket is no refusal
+    Transport u; CHECK(u.open("udpout:127.0.0.1:9")); u.set_io_for_test(nullptr, wr); const uint64_t d = u.connection();
+    calls = 0; say = {-EINTR, -EAGAIN, -ECONNREFUSED, 100};
+    CHECK(u.put(d, f.data(), 20) == Put::AGAIN); CHECK_EQ(calls, 1); CHECK(u.put(d, f.data(), 20) == Put::FULL); CHECK(u.full()); CHECK_EQ(u.refused(), uint64_t(0));
+    CHECK(u.put(d, f.data(), 20) == Put::REFUSED); CHECK_EQ(u.refused(), uint64_t(1)); CHECK(u.is_open()); CHECK(u.put(d, f.data(), 20) == Put::DONE); CHECK(!u.full());
+}
+
 TEST(serial_termios_restored_on_close) {
     int m, sl; char name[128]; CHECK(openpty(&m, &sl, name, nullptr, nullptr) == 0);
     termios t0{}; tcgetattr(sl, &t0); t0.c_cc[VMIN] = 1; t0.c_cc[VTIME] = 0; tcsetattr(sl, TCSANOW, &t0);

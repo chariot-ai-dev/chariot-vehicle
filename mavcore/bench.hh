@@ -28,11 +28,16 @@ struct Bench {
     bool blocked = false; int fail = 0;          // EAGAIN / this errno on every write
     std::function<void()> on_write;              // just before the kernel takes something
     std::function<void(const Event&)> on_event;  // inside the terminator's callback
+    std::function<void()> on_clock;              // whenever the clock is read: the time may jump right before it
+    std::function<void()> on_try;                // before every attempt, also one that takes nothing
+    int intr = 0;                                // so many attempts are interrupted (EINTR)
+    long piece = -1;                             // the next write takes this many bytes (once), or, with `every`, each one
+    bool every = false;
     long short_left = -1;                        // take this many bytes in all, then EAGAIN (-1: no limit)
     std::vector<Got> got; mav::Parser rx;        // what arrived at the autopilot, in order
     std::vector<uint8_t> raw;
     std::vector<Event> evs;
-    Connector c{[this] { return now; }};
+    Connector c{[this] { if (on_clock) on_clock(); return now; }};
     Terminator t;
     uint8_t seq = 0;
 
@@ -45,10 +50,13 @@ struct Bench {
         char name[128]; CHECK(openpty(&m, &sl, name, nullptr, nullptr) == 0);
         rx = mav::Parser();                      // the autopilot's port starts clean, too (one that does not: Plain in stop_test.cc)
         c.transport.set_io_for_test(nullptr, [this](int, void* b, size_t n) -> long {
+            if (on_try) on_try();
+            if (intr > 0) { --intr; errno = EINTR; return -1; }
             if (fail) { errno = fail; return -1; }
             if (blocked || short_left == 0) { errno = EAGAIN; return -1; }
             if (on_write) on_write();
-            const size_t k = short_left > 0 ? std::min<size_t>(n, size_t(short_left)) : n;
+            size_t k = short_left > 0 ? std::min<size_t>(n, size_t(short_left)) : n;
+            if (piece > 0) { k = std::min(k, size_t(piece)); if (!every) piece = -1; }
             if (short_left > 0) short_left -= long(k);
             const uint8_t* p = static_cast<const uint8_t*>(b);
             raw.insert(raw.end(), p, p + k);
@@ -76,6 +84,7 @@ struct Bench {
         if (!batching) deliver();
     }
     void deposit() { c.received(c.transport.connection(), now, batch.data(), batch.size()); batch.clear(); }
+    void arrives(const std::function<void()>& f) { batching = true; f(); batching = false; deposit(); }     // read, not yet handled
     void deliver() { deposit(); c.service(t, false); }
     void hb(uint32_t mode, bool armed, uint8_t status = 4) {
         mav::Heartbeat h; h.type = 10; h.autopilot = 3; h.custom_mode = mode; h.system_status = status;
