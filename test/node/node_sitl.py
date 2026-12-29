@@ -528,7 +528,7 @@ def run(rig: Rig, rep: Report, a, t_sub: float, T0: float) -> int:
         mark = rig.ev_mark()
         t = time.monotonic()
         r = rig.request("ENGAGE")
-        rig.start_cmd(0.0, 0.0)                      # a command must follow within cmd_hold_ms
+        rig.start_cmd(0.0, 0.0)                      # a command must follow within first_cmd_ms
         ev = rig.wait_event(mark, "ENGAGED", 4.0)
         hh = rig.wait_last("health", lambda m: m.drive == 2, 2.0)
         ss = rig.wait_last("state", lambda m: m.mode == GUIDED, 2.0)
@@ -593,24 +593,23 @@ def run(rig: Rig, rep: Report, a, t_sub: float, T0: float) -> int:
     rig.start_cmd(0.8, 0.0)
     time.sleep(1.0)
 
-    # ---- 12. the command stops: CMD_STALE, CMD_HOLD ------------------------------------------------
+    # ---- 12. the command stops: CMD_HOLD after 300 ms ----------------------------------------------
     mark = rig.ev_mark()
     rig.stop_cmd()
     t_last = rig.last_cmd_s
-    stale = rig.wait_event(mark, "CMD_STALE", 2.0)
     hold = rig.wait_event(mark, "CMD_HOLD", 3.0)
     hh = rig.wait_last("health", lambda m: m.drive == 0, 2.0)
     ss = rig.wait_last("state", lambda m: m.mode == HOLD, 3.0)
     stopped = rig.wait_last("ego", lambda m: abs(m.speed) < 0.05, 6.0)
     t_stop = time.monotonic() - t_last
+    stale = [e for _, e in rig.ev_since(mark) if e.name == "CMD_STALE"]
     hl, sl, el = rig.last("health"), rig.last("state"), rig.last("ego")
-    ok = bool(stale) and bool(hold) and stale[0] < hold[0] and 0.25 <= stale[0] - t_last <= 0.5 and \
-        0.95 <= hold[0] - t_last <= 1.25 and bool(hh) and bool(ss) and bool(stopped) and sl.armed
-    rep.add("command stops: STALE, HOLD, IDLE", ok,
-            "CMD_STALE after %s, CMD_HOLD after %s (rule 1: 300 ms / 1000 ms); drive=%s mode=%s armed=%s "
+    ok = bool(hold) and not stale and 0.25 <= hold[0] - t_last <= 0.5 and bool(hh) and bool(ss) and \
+        bool(stopped) and sl.armed
+    rep.add("command stops: HOLD, IDLE", ok,
+            "CMD_HOLD after %s (rule 1: 300 ms), %d CMD_STALE; drive=%s mode=%s armed=%s "
             "last_reason=%s; speed %.3f m/s %.1f s after the last command" % (
-                ("%.0f ms" % ((stale[0] - t_last) * 1e3)) if stale else "MISSING",
-                ("%.0f ms" % ((hold[0] - t_last) * 1e3)) if hold else "MISSING",
+                ("%.0f ms" % ((hold[0] - t_last) * 1e3)) if hold else "MISSING", len(stale),
                 DRIVE.get(hl.drive), sl.mode_name, sl.armed, hl.last_reason_name, el.speed, t_stop))
 
     # a command alone does not drive: no engage, no motion
@@ -678,17 +677,16 @@ def run(rig: Rig, rep: Report, a, t_sub: float, T0: float) -> int:
 
     # ---- 14. the autopilot dies and comes back -----------------------------------------------------
     if not a.sitl_ctl:
-        rep.add("SITL killed: STALE, DOWN", None, "no --sitl-ctl")
+        rep.add("SITL killed: DOWN", None, "no --sitl-ctl")
         rep.add("SITL restarted: UP again", None, "no --sitl-ctl")
     else:
         ctl = Path(a.sitl_ctl)
         pid0, h0 = app_pid(), rig.last("health")
         mark = rig.ev_mark()
         if not sitl_ctl(ctl, "kill"):
-            rep.add("SITL killed: STALE, DOWN", False, "the host did not answer %s/kill" % ctl)
+            rep.add("SITL killed: DOWN", False, "the host did not answer %s/kill" % ctl)
         else:
             t = time.monotonic()
-            st = rig.wait(lambda: [x for x in rig.since("health", t) if x[1].link == 3][:1], 5.0)
             closed = rig.wait(lambda: [x for x in rig.since("health", t) if not x[1].transport_open][:1], 5.0)
             dn = rig.wait(lambda: [x for x in rig.since("health", t) if x[1].link == 0][:1], 10.0)
             ev_st = rig.wait_event(mark, "LINK_STALE", 0.5)
@@ -703,14 +701,13 @@ def run(rig: Rig, rep: Report, a, t_sub: float, T0: float) -> int:
                 r = {"reason": "no reply: %r" % (e,)}
             r_arm = rig.request("ARM") if r.get("reason") == "OK" else {}
             hl = rig.last("health")
-            ok = bool(st) and bool(dn) and bool(closed) and st[0][0] < dn[0][0] and not hl.transport_open and \
+            ok = bool(dn) and bool(closed) and dn[0][0] - t < 2.0 and not hl.transport_open and \
                 hl.link == 0 and pid0 is not None and pid1 == pid0 and r.get("link") == 0 and \
                 r_arm.get("reason") == "LINK" and n_ego == 0 and n_state >= 8 and bool(ev_st) and bool(ev_dn)
-            rep.add("SITL killed: STALE, DOWN", ok,
-                    "link STALE after %s, DOWN after %s (1.5 s / 5 s), transport_open=false after %s; events "
+            rep.add("SITL killed: DOWN", ok,
+                    "link DOWN after %s (the connection closed), transport_open=false after %s; events "
                     "LINK_STALE %s LINK_DOWN %s; now link=%s transport_open=%s hb_age=%d ms; app pid %s -> %s; "
                     "Request(STATUS) link=%s, ARM -> %s; last second: %d MavState, %d EgoState" % (
-                        ("%.2f s" % (st[0][0] - t)) if st else "MISSING",
                         ("%.2f s" % (dn[0][0] - t)) if dn else "MISSING",
                         ("%.2f s" % (closed[0][0] - t)) if closed else "MISSING",
                         "seen" if ev_st else "MISSING", "seen" if ev_dn else "MISSING", LINK.get(hl.link),

@@ -14,10 +14,6 @@
 
 namespace ara::vehicle {
 
-namespace {
-constexpr size_t kRxLimit = 1 << 20;      // MavCtrl drains every 10 ms: 1 MiB is minutes of telemetry
-}
-
 void MavLink::do_start() {}
 
 void MavLink::do_loop() {
@@ -27,31 +23,32 @@ void MavLink::do_loop() {
     std::fprintf(stderr, "[%s] endpoint %s\n", kNodeName, endpoint.c_str());
     uint8_t buf[4096];
     bool was_open = false, said = false;
+    uint64_t conn = 0;                    // which connection the bytes come from; only this thread opens one
     while (!stop_requested()) {
-        if (!hub.transport.is_open()) {
+        if (!hub.link.transport.is_open()) {
             if (was_open) { std::fprintf(stderr, "[%s] %s closed\n", kNodeName, endpoint.c_str()); was_open = false; }
             std::string err;
-            if (!hub.transport.open(endpoint, &err)) {
+            if (!hub.link.transport.open(endpoint, &err)) {
                 if (!said) { std::fprintf(stderr, "[%s] cannot open: %s (retrying every second)\n", kNodeName, err.c_str()); said = true; }
                 for (int i = 0; i < 10 && !stop_requested(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 continue;
             }
+            conn = hub.link.transport.connection();
             hub.reopens.fetch_add(1);
             was_open = true; said = false;
             std::fprintf(stderr, "[%s] %s open\n", kNodeName, endpoint.c_str());
         }
-        const int n = hub.transport.read(buf, sizeof buf, 20);
+        const int n = hub.link.transport.read(buf, sizeof buf, 20);
         if (n <= 0) continue;                 // timeout, or closed (reopened above)
+        hub.link.received(conn, steady_ms(), buf, size_t(n));
         MavCtrl* emitter = nullptr;
         {
             std::lock_guard<std::mutex> l(hub.mu);
-            if (hub.rx.size() + size_t(n) > kRxLimit) hub.rx_overflow.fetch_add(uint64_t(n));
-            else hub.rx.insert(hub.rx.end(), buf, buf + n);
             emitter = hub.emitter;
         }
         if (emitter) ::theia::runtime::post_info(*emitter, "rx");
     }
-    hub.transport.close();
+    hub.link.transport.close();
 }
 
 void MavLink::do_stop() {}

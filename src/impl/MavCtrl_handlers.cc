@@ -2,7 +2,6 @@
 // without Theia, and against ArduRover SITL); this file maps them to the ports of system/vehicle/package.art.
 #include "lib/MavCtrl.hh"
 
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -17,10 +16,10 @@ namespace {
 
 constexpr uint32_t kTickMs = 10;
 
-uint64_t now_ms() {
-    using namespace std::chrono;
-    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-}
+uint64_t now_ms() { return steady_ms(); }
+// What the reader has deposited comes before whatever woke us: a request or a command is judged by the
+// newest state, and a takeover that waits in the buffer counts first.
+void catch_up(mavcore::Terminator& t) { MavHub::instance().link.service(t, now_ms(), false); }
 uint64_t wall_ns() {
     timespec ts{}; clock_gettime(CLOCK_REALTIME, &ts);
     return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
@@ -51,7 +50,7 @@ void MavCtrl::init(MavCtrlState& s) {
     c.decel_max = static_cast<float>(cfg.f64("decel_max", c.decel_max));
     c.alpha_max = static_cast<float>(cfg.f64("alpha_max", c.alpha_max));
     c.cmd_fresh_ms = cfg.u32("cmd_fresh_ms", c.cmd_fresh_ms);
-    c.cmd_hold_ms = cfg.u32("cmd_hold_ms", c.cmd_hold_ms);
+    c.first_cmd_ms = cfg.u32("first_cmd_ms", c.first_cmd_ms);
     c.stale_ms = cfg.u32("stale_ms", c.stale_ms);
     c.down_ms = cfg.u32("down_ms", c.down_ms);
     c.rc_steer_ch = static_cast<uint8_t>(cfg.u32("rc_steer_ch", c.rc_steer_ch));
@@ -66,8 +65,7 @@ void MavCtrl::init(MavCtrlState& s) {
     s.state_period_ms = hz > 0 ? static_cast<uint32_t>(1000.0 / hz) : 100;
 
     s.term = std::make_unique<mavcore::Terminator>(
-        c,
-        [](const uint8_t* d, size_t n) { MavHub::instance().transport.write(d, n); },
+        c, MavHub::instance().link.out(),
         [this](const mavcore::Event& e) {
             MavEvent m{};
             m.ts_ms = now_ms();
@@ -99,16 +97,10 @@ void MavCtrl::handle_info(const char* info, MavCtrlState& s) {
     const bool tick = std::strcmp(info, "tick") == 0;
     if (!tick && std::strcmp(info, "rx") != 0) return;
 
-    // the received bytes, whichever message woke us
-    std::vector<uint8_t> rx;
-    { std::lock_guard<std::mutex> l(hub.mu); rx.swap(hub.rx); }
     const uint64_t now = now_ms();
-    if (!rx.empty()) s.term->on_bytes(rx.data(), rx.size(), now);
-    if (!tick) return;
-
     auto& t = *s.term;
-    t.tick(now);
-    hub.transport.flush();                    // what the kernel did not take last time (whole frames only)
+    hub.link.service(t, now, tick);           // the received bytes, whichever message woke us; then the timers
+    if (!tick) return;
     const auto& vs = t.state();
 
     // EgoState: one per new position sample, only while the EKF has a position
@@ -156,11 +148,11 @@ void MavCtrl::handle_info(const char* info, MavCtrlState& s) {
         m.ts_ms = now;
         m.link = static_cast<decltype(m.link)>(link);
         m.drive = static_cast<decltype(m.drive)>(drive);
-        m.transport_open = hub.transport.is_open();
+        m.transport_open = hub.link.transport.is_open();
         m.hb_age_ms = static_cast<uint32_t>(h.hb_age_ms > 0xFFFFFFFFull ? 0xFFFFFFFFull : h.hb_age_ms);
         m.rx_frames = h.rx.frames; m.rx_crc_errors = h.rx.crc_errors; m.rx_seq_gaps = h.rx.seq_gaps;
-        m.rx_unknown = h.rx.unknown; m.rx_dropped_bytes = h.rx.dropped_bytes + hub.rx_overflow.load();
-        m.tx_dropped_frames = hub.transport.drops();
+        m.rx_unknown = h.rx.unknown; m.rx_dropped_bytes = h.rx.dropped_bytes + hub.link.rx_overflow();
+        m.tx_dropped_frames = hub.link.transport.drops();
         m.tx_frames = h.tx_frames; m.setpoints = h.setpoints; m.clamped = h.clamped;
         m.ack_timeouts = h.ack_timeouts; m.reopens = hub.reopens.load();
         m.last_reason = static_cast<uint32_t>(h.last_reason);
@@ -172,17 +164,21 @@ void MavCtrl::handle_info(const char* info, MavCtrlState& s) {
 }
 
 void MavCtrl::handle_cast(const MavDriveCmd& msg, MavCtrlState& s) {
-    if (s.term) s.term->set_cmd(msg.v, msg.omega, msg.seq, now_ms());
+    if (!s.term) return;
+    catch_up(*s.term);
+    s.term->set_cmd(msg.v, msg.omega, msg.seq, now_ms());
 }
 
 void MavCtrl::handle_cast(const AckermannCmd& msg, MavCtrlState& s) {
     if (!s.term || !s.accept_ackermann) return;
     if (msg.path != 0) return;            // 1 = raw throttle / brake: a CARLA path, not a chair command
+    catch_up(*s.term);
     s.term->set_cmd_ackermann(msg.speed, msg.steer, s.wheelbase, ++s.ack_seq, now_ms());
 }
 
 namespace {
 mavcore::Refuse apply(mavcore::Terminator& t, int kind, uint32_t mode) {
+    catch_up(t);
     const uint64_t now = now_ms();
     switch (kind) {
         case 0: return mavcore::Refuse::OK;                      // STATUS

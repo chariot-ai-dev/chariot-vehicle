@@ -16,7 +16,7 @@
 #include "mavcore/transport.hh"
 #include "test/check.hh"
 
-using mavcore::Transport;
+using namespace mavcore;
 
 static int listen_tcp(uint16_t* port) {
     int s = socket(AF_INET, SOCK_STREAM, 0);
@@ -232,6 +232,52 @@ TEST(rpmsg_a_zero_byte_read_is_not_an_end) {
     for (int i = 0; i < 5; ++i) CHECK_EQ(t.read(buf, sizeof buf, 50), 0);
     CHECK(t.is_open());
     ::close(m); ::close(sl);
+}
+
+// ---- the outbox: what waits, in which order it leaves, and what is taken back --------------------------
+namespace {
+struct Pty {
+    int m, sl; char name[128]; std::vector<std::vector<uint8_t>> wire; bool busy = false; Transport t;
+    Pty() {
+        CHECK(openpty(&m, &sl, name, nullptr, nullptr) == 0); CHECK(t.open(std::string("serial:") + name));
+        t.set_io_for_test(nullptr, [this](int, void* b, size_t n) -> long {
+            if (busy) { errno = EAGAIN; return -1; }
+            const uint8_t* p = static_cast<const uint8_t*>(b); wire.emplace_back(p, p + n); return long(n); });
+    }
+    ~Pty() { t.close(); ::close(m); ::close(sl); }
+    bool put(Out k, uint64_t key, uint8_t fill, size_t n = 20, uint64_t exp = kNever) {
+        const std::vector<uint8_t> f(n, fill); return t.send(t.connection(), k, key, f.data(), n, 0, exp);
+    }
+    std::vector<int> order() const { std::vector<int> o; for (auto& f : wire) o.push_back(f[0]); return o; }
+};
+}  // namespace
+
+TEST(outbox_stop_control_motion_and_one_frame_per_key) {
+    Pty p; p.busy = true;
+    p.put(Out::MOTION, 2, 1); p.put(Out::CONTROL, 10, 2); p.put(Out::CONTROL, 11, 3); p.put(Out::STOP, 12, 4);
+    p.put(Out::MOTION, 2, 5); p.put(Out::CONTROL, 10, 6); p.put(Out::STOP, 11, 7);       // each replaces its predecessor
+    CHECK(p.t.pending(10)); CHECK(!p.t.pending(99)); p.put(Out::CONTROL, 13, 8); p.t.cancel(13);
+    p.busy = false; p.t.flush();
+    CHECK(p.order() == std::vector<int>({4, 7, 6, 5})); CHECK(!p.t.pending(10)); CHECK_EQ(p.t.queued(), size_t(0));
+}
+
+TEST(outbox_a_full_queue_makes_room_for_a_stop) {
+    Pty p; p.busy = true;
+    int taken = 0; for (uint64_t k = 100; k < 200; ++k) taken += p.put(Out::CONTROL, k, 1, 100);
+    CHECK_EQ(taken, 20); CHECK(p.put(Out::STOP, 1, 9, 100)); CHECK(p.put(Out::STOP, 2, 8, 100));
+    p.busy = false; p.t.flush(); auto o = p.order();
+    CHECK(o.size() == 20 && o[0] == 9 && o[1] == 8);
+}
+
+TEST(outbox_expiry_and_connections) {
+    Pty p; p.busy = true;
+    p.put(Out::MOTION, 2, 1, 20, 100); p.put(Out::CONTROL, 3, 2, 20, 200); p.put(Out::CONTROL, 4, 3);
+    p.busy = false; p.t.flush(200); CHECK(p.order() == std::vector<int>({3}));
+    const uint64_t old = p.t.connection(); uint8_t f[4] = {};
+    CHECK(old > 0); p.t.close(); CHECK_EQ(p.t.connection(), uint64_t(0));
+    CHECK(!p.t.send(old, Out::STOP, 1, f, 4, 0, kNever)); CHECK(!p.t.send(0, Out::STOP, 1, f, 4, 0, kNever));
+    CHECK(p.t.open(std::string("serial:") + p.name)); CHECK(p.t.connection() != old);
+    CHECK(!p.t.send(old, Out::STOP, 1, f, 4, 0, kNever)); CHECK(p.t.send(p.t.connection(), Out::STOP, 1, f, 4, 0, kNever));
 }
 
 TEST(serial_termios_restored_on_close) {

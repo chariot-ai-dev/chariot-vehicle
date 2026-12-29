@@ -1,3 +1,3 @@
 # mavcore
 
-transport, terminator and failsafe rules.
+transport, terminator (the rules) and connector, which joins them.

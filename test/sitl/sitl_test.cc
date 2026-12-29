@@ -1,4 +1,4 @@
-// sitl_test: the connector (mavcore::Terminator + Transport) against ArduRover SITL, in real time.
+// sitl_test: the connector (mavcore::Terminator, Connector, Transport) against ArduRover SITL, in real time.
 // Started by run_sitl.sh. Steps: heartbeat / link, state in, mode + arm, guided velocity out (straight,
 // turn, reverse), command-loss (rule 1), Linux silent (rule 3a: ArduRover's own 3 s stop), mode changed by
 // a ground station (rule 4), autopilot silent (rule 2: SIGSTOP of the SITL process), e-stop.
@@ -15,8 +15,7 @@
 #include <string>
 #include <vector>
 
-#include "mavcore/terminator.hh"
-#include "mavcore/transport.hh"
+#include "mavcore/connector.hh"
 
 using namespace mavcore;
 
@@ -41,27 +40,36 @@ std::string fmt(const char* f, ...) {
 }
 
 struct Rig {
-    Transport tr;
+    Connector link;
     std::vector<Event> evs;
     Terminator t;
     uint32_t seq = 0;
     bool verbose = false;
     explicit Rig(Config c)
-        : t(c, [this](const uint8_t* d, size_t n) { tr.write(d, n); },
+        : t(c, link.out(),
             [this](const Event& e) {
                 evs.push_back(e);
                 if (e.kind == Ev::STATUSTEXT) std::printf("           | %s\n", e.text.c_str());
                 else if (verbose || e.kind != Ev::ACK)
                     std::printf("           . event %d code %u value %d %s\n", int(e.kind), e.code, e.value, e.text.c_str());
             }) {}
-    // Runs the connector for ms. tick = false freezes its transmit side (a silent Linux): it still listens.
+    // the test's own view of the vehicle while the connector stands still
+    mav::Parser watch; mav::Attitude w_att; mav::LocalPositionNed w_pos;
+    float watched_speed() const { return w_pos.vx * std::cos(w_att.yaw) + w_pos.vy * std::sin(w_att.yaw); }
+    // Runs the connector for ms. tick = false: its control thread stands still and nothing is transmitted; the
+    // reader goes on, what it reads waits for the control thread.
     void run(uint64_t ms, bool tick = true, const std::function<void()>& each = {}) {
         uint8_t buf[2048];
         for (uint64_t end = now_ms() + ms; now_ms() < end;) {
-            const int n = tr.read(buf, sizeof buf, 5);
-            if (n > 0) t.on_bytes(buf, size_t(n), now_ms());
+            const int n = link.transport.read(buf, sizeof buf, 5);
+            if (n > 0) link.received(link.transport.connection(), now_ms(), buf, size_t(n));
+            if (!tick) {
+                if (n > 0) watch.feed(buf, size_t(n), [this](const mav::Frame& f) { mav::decode(f, w_att); mav::decode(f, w_pos); });
+                continue;
+            }
+            link.service(t, now_ms(), false);
             if (each) each();
-            if (tick) t.tick(now_ms());
+            link.service(t, now_ms(), true);
         }
     }
     bool until(const std::function<bool()>& pred, uint64_t timeout_ms, const std::function<void()>& each = {}) {
@@ -107,7 +115,7 @@ int main(int argc, char** argv) {
     Rig g(cfg); g.verbose = verbose;
     std::string err;
     bool opened = false;
-    for (int i = 0; i < 50 && !opened; ++i) { opened = g.tr.open(endpoint, &err); if (!opened) usleep(200000); }
+    for (int i = 0; i < 50 && !opened; ++i) { opened = g.link.transport.open(endpoint, &err); if (!opened) usleep(200000); }
     step("transport open", opened, opened ? endpoint : err);
     if (!opened) return 1;
     const auto& vs = g.t.state();
@@ -182,11 +190,11 @@ int main(int argc, char** argv) {
 
     // 4. rule 1: the command stops
     g.drive(1.0f, 0, 4000);
-    int stale0 = g.count(Ev::CMD_STALE), hold0 = g.count(Ev::CMD_HOLD);
-    g.run(500);
-    step("rule 1: no command for 0.5 s -> zero velocity streamed", g.t.drive() == Drive::ZEROING && g.count(Ev::CMD_STALE) == stale0 + 1);
-    g.run(1000);
-    step("rule 1: 1 s -> HOLD requested, IDLE", g.t.drive() == Drive::IDLE && g.count(Ev::CMD_HOLD) == hold0 + 1 &&
+    int hold0 = g.count(Ev::CMD_HOLD);
+    g.run(150);
+    step("rule 1: no command for 0.15 s -> still driving", g.t.drive() == Drive::ACTIVE && g.count(Ev::CMD_HOLD) == hold0);
+    g.run(350);
+    step("rule 1: 0.3 s -> HOLD requested, IDLE", g.t.drive() == Drive::IDLE && g.count(Ev::CMD_HOLD) == hold0 + 1 &&
          g.until([&] { return vs.mode == HOLD; }, 3000), mode_name(vs.mode));
     step("rule 1: the chair stands", g.until([&] { return std::fabs(g.t.ego(now_ms()).speed) < 0.1; }, 5000),
          fmt("speed %.2f", g.t.ego(now_ms()).speed));
@@ -198,13 +206,13 @@ int main(int argc, char** argv) {
     step("re-engage", g.engage());
     g.drive(1.0f, 0, 4000);
     const float v_before = g.t.ego(now_ms()).speed;
-    g.run(2000, false);                                   // frozen: nothing transmitted, still listening
-    const float v_2s = vs.vn * std::cos(vs.yaw) + vs.ve * std::sin(vs.yaw);
+    g.run(2000, false);                                   // the control thread stands still: nothing is transmitted
+    const float v_2s = g.watched_speed();
     g.run(3000, false);
-    const float v_5s = vs.vn * std::cos(vs.yaw) + vs.ve * std::sin(vs.yaw);
+    const float v_5s = g.watched_speed();
     step("rule 3a: Linux silent: ArduRover keeps the target < 3 s, then stops", v_before > 0.7f && v_2s > 0.5f && std::fabs(v_5s) < 0.15f,
          fmt("speed before %.2f, after 2 s %.2f, after 5 s %.2f (mode %s)", v_before, v_2s, v_5s, mode_name(vs.mode)));
-    g.run(300);                                           // the connector wakes up: its command is long stale
+    g.run(300);                                           // it wakes up: the pause itself ends the drive
     step("rule 3a: the woken connector does not resume", g.t.drive() != Drive::ACTIVE, to_string(g.t.drive()));
     g.until([&] { return vs.mode == HOLD; }, 3000);
 

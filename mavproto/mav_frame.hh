@@ -114,6 +114,8 @@ public:
         buf_.erase(buf_.begin(), buf_.begin() + static_cast<std::ptrdiff_t>(i));
     }
     const ParserStats& stats() const { return st_; }
+    // A new connection: a half-received frame and the sequence count are the old one's. The counters stay.
+    void reset() { buf_.clear(); have_src_ = false; }
 
 private:
     void track_seq(const Frame& f) {

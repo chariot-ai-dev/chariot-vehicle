@@ -27,7 +27,20 @@ float slew(float cur, float target, float up, float down, float dt) {
     const float step = (shrinking ? down : up) * dt;
     return cur + std::clamp(target - cur, -step, step);
 }
-bool driving(Drive d) { return d == Drive::ENGAGING || d == Drive::ACTIVE || d == Drive::ZEROING; }
+constexpr uint64_t kKeyHeartbeat = 1, kKeySetpoint = 2;       // commands: their number << 32
+constexpr uint64_t key_of(uint16_t cmd) { return uint64_t(cmd) << 32; }
+
+struct SendAll : Outbox {
+    Terminator::SendFn f;
+    explicit SendAll(Terminator::SendFn g) : f(std::move(g)) {}
+    bool send(Out, uint64_t, const uint8_t* d, size_t n, uint64_t, uint64_t) override { if (f) f(d, n); return true; }
+    bool pending(uint64_t) override { return false; }
+    void cancel(uint64_t) override {}
+    void cancel_motion() override {}
+    void cancel_all() override {}
+};
+
+bool driving(Drive d) { return d == Drive::ENGAGING || d == Drive::ACTIVE; }
 }  // namespace
 
 const char* mode_name(uint32_t m) {
@@ -70,8 +83,11 @@ const char* to_string(Ev k) {
     }
 }
 
-Terminator::Terminator(Config cfg, SendFn send, EventFn ev)
-    : cfg_(cfg), send_(std::move(send)), ev_(std::move(ev)) {
+Terminator::Terminator(Config cfg, SendFn send, EventFn ev) : Terminator(cfg, *new SendAll(std::move(send)), std::move(ev)) {
+    own_out_.reset(out_);
+}
+
+Terminator::Terminator(Config cfg, Outbox& out, EventFn ev) : cfg_(cfg), out_(&out), ev_(std::move(ev)) {
     const std::pair<uint32_t, float> s[] = {
         {mav::Attitude::ID, cfg_.hz_attitude}, {mav::LocalPositionNed::ID, cfg_.hz_local_pos},
         {mav::GlobalPositionInt::ID, cfg_.hz_global_pos}, {mav::GpsRawInt::ID, cfg_.hz_gps},
@@ -84,9 +100,10 @@ Terminator::Terminator(Config cfg, SendFn send, EventFn ev)
 // ---- entry bookkeeping: the monotone clock and the deferred events -------------------------------
 void Terminator::enter(uint64_t now) {
     if (now > now_) now_ = now;
-    ++depth_;
+    if (depth_++ == 0) check_deadlines();              // before the entry's own data
 }
 void Terminator::leave() {
+    if (depth_ == 1 && kick_) step();                  // a stop does not wait for the next tick
     if (--depth_ > 0) return;
     while (!evq_.empty()) {
         std::vector<Event> q; q.swap(evq_);
@@ -98,11 +115,19 @@ void Terminator::emit(Ev k, uint32_t code, int32_t value, std::string text) {
 }
 
 template <class M>
-void Terminator::tx(const M& m) {
+bool Terminator::tx(const M& m, Out kind, uint64_t key, uint64_t expires) {
     uint8_t buf[mav::kMaxFrame];
     const size_t n = mav::encode_msg(cfg_.sysid, cfg_.compid, tx_seq_++, m, buf);
     ++tx_frames_;
-    if (send_) send_(buf, n);
+    return out_->send(kind, key, buf, n, now_, expires);
+}
+
+bool Terminator::tx_command(uint16_t cmd, float p1, float p2, uint8_t confirmation, uint64_t key, bool stop,
+                            uint64_t expires) {
+    mav::CommandLong m;
+    m.target_system = vs_.vsysid; m.target_component = vs_.vcompid;
+    m.command = cmd; m.confirmation = confirmation; m.param1 = p1; m.param2 = p2;
+    return tx(m, stop ? Out::STOP : Out::CONTROL, key, expires);
 }
 
 Terminator::Stream* Terminator::stream(uint32_t id) {
@@ -133,6 +158,7 @@ bool Terminator::sticks_neutral() const {
 
 void Terminator::on_bytes(const uint8_t* data, size_t n, uint64_t now) {
     enter(now);
+    if (!in_feed_) rx_now_ = std::min(now, now_);
     if (in_feed_) {
         rx_defer_.insert(rx_defer_.end(), data, data + n);        // fed from inside the parser's callback
     } else {
@@ -147,6 +173,31 @@ void Terminator::on_bytes(const uint8_t* data, size_t n, uint64_t now) {
     leave();
 }
 
+void Terminator::disconnected(uint64_t now) {
+    enter(now);
+    if (link_ == Link::SYNC || link_ == Link::UP) set_link(Link::STALE);   // who listens for STALE as a stop hears it
+    set_link(Link::DOWN);                                // samples, requests, unsent frames
+    parser_.reset(); rx_defer_.clear();
+    hb_sent_ = false;                                    // the new connection hears from us at once
+    if (!estop_confirmed_) estop_tx_done_ = false;       // and gets an e-stop that nobody has confirmed
+    leave();
+}
+
+void Terminator::forget_vehicle() {
+    vs_.vsysid = vs_.vcompid = 0;                        // telemetry counts again after a heartbeat
+    vs_.have_att = vs_.have_pos = vs_.have_ekf = vs_.have_rc = false;
+    for (auto& s : streams_) { s.seen = false; s.requested = false; s.asks = 0; }
+}
+
+void Terminator::clear_slots() {
+    for (const auto& s : slots_) {
+        // an unanswered HOLD is still wanted: if the autopilot comes back in GUIDED, it is asked again
+        if (s.command == kCmdSetMode && s.stop()) hold_on_return_ = true;
+        out_->cancel(s.key());
+    }
+    slots_.clear();
+}
+
 void Terminator::set_link(Link l) {
     if (l == link_) return;
     link_ = l; link_since_ = now_;
@@ -155,24 +206,20 @@ void Terminator::set_link(Link l) {
         case Link::UP:   emit(Ev::LINK_UP); break;
         case Link::STALE:
             emit(Ev::LINK_STALE);
-            purge_drive_requests();
             // rule 2: stop driving; zeros and HOLD keep going out until DOWN; nothing resumes by itself
             if (driving(drive_)) {
-                drive_ = Drive::IDLE; last_reason_ = Ev::LINK_STALE;
-                out_v_ = out_w_ = 0; have_cmd_ = false; guided_acked_ = false;
+                end_drive(Drive::IDLE, false); last_reason_ = Ev::LINK_STALE;
                 zero_while_stale_ = true; hold_on_return_ = true; stale_hold_ms_ = now_;
-                mav::CommandLong m;
-                m.target_system = vs_.vsysid; m.target_component = vs_.vcompid;
-                m.command = kCmdSetMode; m.param1 = 1; m.param2 = float(HOLD);
-                tx(m);                               // the autopilot may still hear us
+                // the autopilot may still hear us
+                tx_command(kCmdSetMode, 1, float(HOLD), 0, key_of(kCmdSetMode), true, kNever);
+            } else {
+                purge_drive_requests(); out_->cancel_motion();
             }
             break;
         case Link::DOWN:
             emit(Ev::LINK_DOWN);
-            slots_.clear();
-            vs_.have_att = vs_.have_pos = vs_.have_ekf = vs_.have_rc = false;
-            zero_while_stale_ = false;
-            for (auto& s : streams_) { s.seen = false; s.requested = false; s.asks = 0; }
+            clear_slots(); out_->cancel_all(); forget_vehicle();
+            zero_while_stale_ = false; zero_until_ms_ = 0;
             break;
     }
 }
@@ -190,31 +237,42 @@ void Terminator::handle(const mav::Frame& f) {
         const bool armed_changed = known && armed != vs_.armed;
         vs_.vsysid = f.sysid; vs_.vcompid = f.compid;
         vs_.mode = hb.custom_mode; vs_.armed = armed; vs_.system_status = hb.system_status;
-        vs_.hb_ms = vs_.rx_ms = now_; ++vs_.hb_count;
+        vs_.hb_ms = vs_.rx_ms = rx_now_; ++vs_.hb_count;
         if (mode_changed) emit(Ev::MODE, vs_.mode, 0, mode_name(vs_.mode));
         if (armed_changed) emit(armed ? Ev::ARMED : Ev::DISARMED);
         if (link_ == Link::DOWN || link_ == Link::STALE) set_link(Link::SYNC);
         if (hold_on_return_) {
             // we were driving when the autopilot went silent: leave the mode we had asked for
             hold_on_return_ = false; zero_while_stale_ = false;
-            if (vs_.mode == GUIDED && drive_ == Drive::IDLE) request(kCmdSetMode, 1, float(HOLD), cfg_.ack_tries);
+            if (vs_.mode == GUIDED && !driving(drive_)) request(kCmdSetMode, 1, float(HOLD), cfg_.ack_tries);
+        }
+        // rule 4, on receipt: a later heartbeat, even of the same batch, does not undo a takeover
+        if (driving(drive_)) {
+            const bool guided = vs_.mode == GUIDED;
+            const bool granted = drive_ != Drive::ENGAGING || guided_acked_ || guided_seen_;
+            if (!vs_.armed) stop_driving(Drive::YIELDED, Ev::YIELD_DISARMED, false);
+            else if (!guided && (granted || vs_.mode != HOLD)) stop_driving(Drive::YIELDED, Ev::YIELD_MODE, false);
+            else if (guided) guided_seen_ = true;
+        } else if (vs_.mode == GUIDED && now_ < undo_guided_until_ms_) {
+            undo_guided_until_ms_ = 0;                                 // our GUIDED came through after its engage had ended
+            request(kCmdSetMode, 1, float(HOLD), cfg_.ack_tries);
         }
         if (drive_ == Drive::ESTOP && estop_tx_done_ && !vs_.armed && vs_.mode == HOLD) estop_confirmed_ = true;
         return;
     }
     if (vs_.vsysid == 0 || f.sysid != vs_.vsysid || f.compid != vs_.vcompid) return;
-    vs_.rx_ms = now_;
-    if (Stream* s = stream(f.msgid)) { s->rx_ms = now_; s->seen = true; s->asks = 0; }
+    vs_.rx_ms = rx_now_;
+    if (Stream* s = stream(f.msgid)) { s->rx_ms = rx_now_; s->seen = true; s->asks = 0; }
     switch (f.msgid) {
         case mav::Attitude::ID: {
             const auto m = mav::Attitude::unpack(f.payload);
-            vs_.have_att = true; vs_.att_boot_ms = m.time_boot_ms; vs_.att_ms = now_;
+            vs_.have_att = true; vs_.att_boot_ms = m.time_boot_ms; vs_.att_ms = rx_now_;
             vs_.roll = m.roll; vs_.pitch = m.pitch; vs_.yaw = m.yaw;
             vs_.rollspeed = m.rollspeed; vs_.pitchspeed = m.pitchspeed; vs_.yawspeed = m.yawspeed;
             break; }
         case mav::LocalPositionNed::ID: {
             const auto m = mav::LocalPositionNed::unpack(f.payload);
-            vs_.have_pos = true; vs_.pos_boot_ms = m.time_boot_ms; vs_.pos_ms = now_;
+            vs_.have_pos = true; vs_.pos_boot_ms = m.time_boot_ms; vs_.pos_ms = rx_now_;
             vs_.n = m.x; vs_.e = m.y; vs_.d = m.z; vs_.vn = m.vx; vs_.ve = m.vy; vs_.vd = m.vz;
             break; }
         case mav::GlobalPositionInt::ID: {
@@ -227,7 +285,7 @@ void Terminator::handle(const mav::Frame& f) {
             break; }
         case mav::EkfStatusReport::ID: {
             const auto m = mav::EkfStatusReport::unpack(f.payload);
-            vs_.have_ekf = true; vs_.ekf_ms = now_; vs_.ekf_flags = m.flags;
+            vs_.have_ekf = true; vs_.ekf_ms = rx_now_; vs_.ekf_flags = m.flags;
             vs_.ekf_vel_var = m.velocity_variance;
             vs_.ekf_pos_var = m.pos_horiz_variance; vs_.ekf_compass_var = m.compass_variance;
             break; }
@@ -245,11 +303,13 @@ void Terminator::handle(const mav::Frame& f) {
             break; }
         case mav::RcChannels::ID: {
             const auto m = mav::RcChannels::unpack(f.payload);
-            vs_.have_rc = true; vs_.rc_ms = now_;
+            vs_.have_rc = true; vs_.rc_ms = rx_now_;
             vs_.rc_count = m.chancount; vs_.rc_rssi = m.rssi;
             const uint16_t ch[8] = {m.chan1_raw, m.chan2_raw, m.chan3_raw, m.chan4_raw,
                                     m.chan5_raw, m.chan6_raw, m.chan7_raw, m.chan8_raw};
             std::copy(ch, ch + 8, vs_.rc);
+            // rule 6, on receipt: sticks that are neutral again in the next report did take over
+            if (driving(drive_) && rc_fresh() && !sticks_neutral()) stop_driving(Drive::YIELDED, Ev::YIELD_STICKS, true);
             break; }
         case mav::ServoOutputRaw::ID: {
             const auto m = mav::ServoOutputRaw::unpack(f.payload);
@@ -263,6 +323,7 @@ void Terminator::handle(const mav::Frame& f) {
             for (auto it = slots_.begin(); it != slots_.end(); ++it) {
                 if (!it->sent || it->command != m.command) continue;
                 was_guided = it->command == kCmdSetMode && it->p2 == float(GUIDED);
+                out_->cancel(it->key());                               // a repetition that has not left yet
                 slots_.erase(it); matched = true;
                 break;
             }
@@ -283,24 +344,48 @@ void Terminator::handle(const mav::Frame& f) {
 
 // ---- requests to the autopilot: one slot per key ---------------------------------------------------
 void Terminator::request(uint16_t cmd, float p1, float p2, uint8_t tries, uint32_t key2) {
-    for (auto& s : slots_) {
-        if (s.command == cmd && s.key2 == key2) { s = Slot{cmd, key2, p1, p2, tries, 0, false, 0}; return; }
-    }
-    const Slot s{cmd, key2, p1, p2, tries, 0, false, 0};
+    const Slot s{cmd, key2, p1, p2, tries, 0, false, 0, now_};
+    if (s.stop()) kick_ = true;
+    for (auto& o : slots_) if (o.command == cmd && o.key2 == key2) { out_->cancel(o.key()); o = s; return; }
     if (cmd == kCmdMsgInterval) slots_.push_back(s);
     else slots_.insert(slots_.begin(), s);            // arm / mode go out before the stream requests
 }
 
 void Terminator::purge_drive_requests() {
-    slots_.erase(std::remove_if(slots_.begin(), slots_.end(), [](const Slot& s) {
-        return (s.command == kCmdArm && s.p1 > 0.5f) || (s.command == kCmdSetMode && s.p2 != float(HOLD));
-    }), slots_.end());
+    for (auto it = slots_.begin(); it != slots_.end();) {
+        if (it->command == kCmdMsgInterval || it->stop()) { ++it; continue; }
+        out_->cancel(it->key());
+        it = slots_.erase(it);
+    }
+}
+
+// An arm or a mode is asked for under conditions, and waits for the pump or for room in the channel. As long
+// as it has not left, the conditions must hold; and what waits too long is not sent late.
+void Terminator::check_requests() {
+    for (size_t i = 0; i < slots_.size();) {
+        const Slot s = slots_[i];
+        const bool unsent = !s.sent || out_->pending(s.key());
+        if (s.command == kCmdMsgInterval || s.stop() || !unsent) { ++i; continue; }
+        const bool guided_engage = s.command == kCmdSetMode && s.p2 == float(GUIDED) && drive_ == Drive::ENGAGING;
+        Refuse r = s.command == kCmdArm ? arm_blocked() : guided_engage ? engage_blocked()
+                   : link_ != Link::UP  ? Refuse::LINK  : Refuse::OK;
+        if (r == Refuse::OK && age(s.asked_ms) >= cfg_.ack_timeout_ms) r = Refuse::BUSY;      // no room in the channel
+        if (r == Refuse::OK) { ++i; continue; }
+        out_->cancel(s.key());
+        slots_.erase(slots_.begin() + long(i));
+        const std::string why = std::string("not sent: ") + to_string(r);
+        if (guided_engage) stop_driving(Drive::IDLE, Ev::ENGAGE_FAILED, false, int32_t(r), why);
+        else emit(Ev::ACK_TIMEOUT, s.command, int32_t(r), why);
+        i = 0;                                         // the slots may have changed
+    }
 }
 
 void Terminator::pump_commands() {
     if (link_ == Link::DOWN) return;
+    check_requests();
     for (size_t i = 0; i < slots_.size();) {
         Slot& s = slots_[i];
+        if (s.sent && out_->pending(s.key())) { s.sent_ms = now_; ++i; continue; }   // not left yet: nobody can have answered
         if (s.sent && age(s.sent_ms) < cfg_.ack_timeout_ms) { ++i; continue; }
         if (s.sent) {
             // unanswered. Is it already true (the answer was lost)? Then it is done, not repeated.
@@ -323,12 +408,10 @@ void Terminator::pump_commands() {
                 continue;
             }
         }
-        mav::CommandLong m;
-        m.target_system = vs_.vsysid; m.target_component = vs_.vcompid;
-        m.command = s.command; m.confirmation = s.tries;
-        m.param1 = s.p1; m.param2 = s.p2;
-        s.sent = true; s.sent_ms = now_; ++s.tries;
-        tx(m);
+        const bool once = !s.stop() && s.command != kCmdMsgInterval;
+        if (tx_command(s.command, s.p1, s.p2, s.tries, s.key(), s.stop(), once ? s.asked_ms + cfg_.ack_timeout_ms : kNever)) {
+            s.sent = true; s.sent_ms = now_; ++s.tries;
+        }
         ++i;
     }
 }
@@ -352,15 +435,33 @@ void Terminator::send_setpoint(float v, float omega) {
     m.coordinate_frame = kFrameBodyNed; m.type_mask = kMaskVelYawRate;
     m.vx = v; m.yaw_rate = -omega;              // MAVLink yaw rate is + clockwise (NED)
     ++setpoints_;
-    tx(m);
+    uint64_t expires = now_ + cfg_.setpoint_ttl_ms;
+    if (drive_ == Drive::ACTIVE && have_cmd_) expires = std::min(expires, cmd_ms_ + cfg_.cmd_fresh_ms);
+    tx(m, Out::MOTION, kKeySetpoint, expires);
 }
 
-void Terminator::stop_driving(Drive to, Ev why, bool hold) {
-    drive_ = to; last_reason_ = why; out_v_ = out_w_ = 0;
-    have_cmd_ = false; guided_acked_ = false;
+bool Terminator::guided_unsettled() const {
+    if (drive_ != Drive::ENGAGING || guided_acked_ || guided_seen_) return false;
+    for (const auto& s : slots_)
+        if (s.command == kCmdSetMode && s.p2 == float(GUIDED)) return s.sent && !out_->pending(s.key());
+    return false;
+}
+
+void Terminator::end_drive(Drive to, bool hold) {
+    if (guided_unsettled()) undo_guided_until_ms_ = now_ + cfg_.engage_timeout_ms;
+    drive_ = to; out_v_ = out_w_ = 0; have_cmd_ = false; guided_acked_ = guided_seen_ = false;
+    out_->cancel_motion();
     purge_drive_requests();
-    if (hold) { zero_until_ms_ = now_ + 1000; request(kCmdSetMode, 1, float(HOLD), cfg_.ack_tries); }
-    emit(why, vs_.mode, 0, mode_name(vs_.mode));
+    if (hold && link_ != Link::DOWN) {
+        zero_until_ms_ = now_ + 1000; sp_sent_ = false;                // the first zero at once
+        request(kCmdSetMode, 1, float(HOLD), cfg_.ack_tries);
+    }
+}
+
+void Terminator::stop_driving(Drive to, Ev why, bool hold, int32_t value, std::string text) {
+    end_drive(to, hold);
+    last_reason_ = why;
+    emit(why, vs_.mode, value, text.empty() ? std::string(mode_name(vs_.mode)) : std::move(text));
 }
 
 void Terminator::set_cmd(float v, float omega, uint32_t seq, uint64_t now, CmdSource src) {
@@ -382,21 +483,36 @@ void Terminator::set_cmd_ackermann(float v, float steer, float wheelbase, uint32
     set_cmd(v, v * std::tan(steer) / wheelbase, seq, now, CmdSource::ACKERMANN);
 }
 
+Refuse Terminator::arm_blocked() const {
+    if (link_ != Link::UP) return Refuse::LINK;
+    if (vs_.mode != HOLD) return Refuse::MODE;
+    if (vs_.system_status >= 5) return Refuse::FAILSAFE;               // MAV_STATE_CRITICAL and above
+    if (!vs_.have_ekf || (cfg_.hz_ekf > 0 && age(vs_.ekf_ms) > cfg_.data_stale_ms)) return Refuse::STALE_DATA;
+    if (!(vs_.ekf_flags & kEkfAttitude)) return Refuse::EKF;
+    if (cfg_.arm_needs_position && !ekf_position_ok()) return Refuse::EKF;
+    if (have_cmd_ && age(cmd_ms_) < cfg_.cmd_fresh_ms &&
+        (std::fabs(cmd_v_) > 0.01f || std::fabs(cmd_w_) > 0.01f)) return Refuse::CMD_NOT_ZERO;
+    if (!rc_fresh()) return Refuse::STALE_DATA;
+    return sticks_neutral() ? Refuse::OK : Refuse::STICKS;
+}
+
+Refuse Terminator::engage_blocked() const {
+    if (link_ != Link::UP) return Refuse::LINK;
+    // HOLD: any other mode is someone else's. GUIDED: only once we got it, at activation
+    const bool ours = drive_ == Drive::ENGAGING && guided_acked_ && vs_.mode == GUIDED;
+    if (vs_.mode != HOLD && !ours) return Refuse::MODE;
+    if (other_mode_asked_ && vs_.hb_ms <= other_mode_ms_) return Refuse::MODE;
+    if (!vs_.armed || (disarm_asked_ && vs_.hb_ms <= disarm_ms_)) return Refuse::NOT_ARMED;
+    if (!vs_.have_ekf || (cfg_.hz_ekf > 0 && age(vs_.ekf_ms) > cfg_.data_stale_ms)) return Refuse::STALE_DATA;
+    if (!ekf_position_ok()) return Refuse::EKF;
+    if (!rc_fresh()) return Refuse::STALE_DATA;
+    return sticks_neutral() ? Refuse::OK : Refuse::STICKS;
+}
+
 Refuse Terminator::arm(uint64_t now) {
     enter(now);
-    Refuse r = Refuse::OK;
-    if (drive_ == Drive::ESTOP) r = Refuse::ESTOP;
-    else if (link_ != Link::UP) r = Refuse::LINK;
-    else if (drive_ != Drive::IDLE) r = Refuse::BUSY;
-    else if (vs_.mode != HOLD) r = Refuse::MODE;
-    else if (vs_.system_status >= 5) r = Refuse::FAILSAFE;             // MAV_STATE_CRITICAL and above
-    else if (!vs_.have_ekf || (cfg_.hz_ekf > 0 && age(vs_.ekf_ms) > cfg_.data_stale_ms)) r = Refuse::STALE_DATA;
-    else if (!(vs_.ekf_flags & kEkfAttitude)) r = Refuse::EKF;
-    else if (cfg_.arm_needs_position && !ekf_position_ok()) r = Refuse::EKF;
-    else if (have_cmd_ && age(cmd_ms_) < cfg_.cmd_fresh_ms &&
-             (std::fabs(cmd_v_) > 0.01f || std::fabs(cmd_w_) > 0.01f)) r = Refuse::CMD_NOT_ZERO;
-    else if (!rc_fresh()) r = Refuse::STALE_DATA;
-    else if (!sticks_neutral()) r = Refuse::STICKS;
+    const Refuse r = drive_ == Drive::ESTOP ? Refuse::ESTOP : link_ != Link::UP ? Refuse::LINK
+                   : drive_ != Drive::IDLE  ? Refuse::BUSY  : arm_blocked();
     if (r == Refuse::OK) request(kCmdArm, 1, 0, 1);                    // once: an arm is never repeated blindly
     leave();
     return r;
@@ -405,7 +521,9 @@ Refuse Terminator::arm(uint64_t now) {
 Refuse Terminator::disarm(uint64_t now) {
     enter(now);
     Refuse r = Refuse::OK;
-    purge_drive_requests();
+    if (driving(drive_)) end_drive(Drive::IDLE, true);                 // HOLD too: the autopilot may refuse the disarm
+    else purge_drive_requests();
+    disarm_asked_ = true; disarm_ms_ = now_;
     if (link_ == Link::DOWN) r = Refuse::LINK;
     else request(kCmdArm, 0, 0, cfg_.ack_tries);
     leave();
@@ -414,19 +532,11 @@ Refuse Terminator::disarm(uint64_t now) {
 
 Refuse Terminator::engage(uint64_t now) {
     enter(now);
-    Refuse r = Refuse::OK;
-    if (drive_ == Drive::ESTOP) r = Refuse::ESTOP;
-    else if (link_ != Link::UP) r = Refuse::LINK;
-    else if (drive_ != Drive::IDLE) r = Refuse::BUSY;                  // YIELDED: release() first
-    else if (vs_.mode != HOLD) r = Refuse::MODE;                       // any other mode is someone else's
-    else if (!vs_.armed) r = Refuse::NOT_ARMED;
-    else if (!vs_.have_ekf || (cfg_.hz_ekf > 0 && age(vs_.ekf_ms) > cfg_.data_stale_ms)) r = Refuse::STALE_DATA;
-    else if (!ekf_position_ok()) r = Refuse::EKF;
-    else if (!rc_fresh()) r = Refuse::STALE_DATA;
-    else if (!sticks_neutral()) r = Refuse::STICKS;
+    const Refuse r = drive_ == Drive::ESTOP ? Refuse::ESTOP : link_ != Link::UP ? Refuse::LINK
+                   : drive_ != Drive::IDLE  ? Refuse::BUSY  : engage_blocked();   // YIELDED: release() first
     if (r == Refuse::OK) {
-        drive_ = Drive::ENGAGING; engage_ms_ = now_; guided_acked_ = false;
-        have_cmd_ = false; out_v_ = out_w_ = 0;
+        drive_ = Drive::ENGAGING; engage_ms_ = now_; guided_acked_ = guided_seen_ = false;
+        have_cmd_ = false; out_v_ = out_w_ = 0; undo_guided_until_ms_ = 0; zero_until_ms_ = 0;
         request(kCmdSetMode, 1, float(GUIDED), 1);
     }
     leave();
@@ -435,15 +545,8 @@ Refuse Terminator::engage(uint64_t now) {
 
 void Terminator::disengage(uint64_t now) {
     enter(now);
-    if (drive_ != Drive::ESTOP) {
-        const bool ours = driving(drive_);                             // only then is the mode ours to change
-        purge_drive_requests();
-        drive_ = Drive::IDLE; out_v_ = out_w_ = 0; have_cmd_ = false; guided_acked_ = false;
-        if (ours && link_ != Link::DOWN) {
-            zero_until_ms_ = now_ + 1000;
-            request(kCmdSetMode, 1, float(HOLD), cfg_.ack_tries);
-        }
-    }
+    if (driving(drive_)) end_drive(Drive::IDLE, true);                 // only then is the mode ours to change
+    else if (drive_ != Drive::ESTOP) purge_drive_requests();           // YIELDED stays: release() ends it
     leave();
 }
 
@@ -451,11 +554,11 @@ void Terminator::estop(uint64_t now) {
     enter(now);
     if (drive_ != Drive::ESTOP) {                                      // repeated calls change nothing
         emit(Ev::ESTOP);
-        drive_ = Drive::ESTOP; last_reason_ = Ev::ESTOP; out_v_ = out_w_ = 0; have_cmd_ = false;
-        guided_acked_ = false; zero_while_stale_ = false; hold_on_return_ = false;
-        slots_.clear();
-        estop_ms_ = now_; estop_tx_done_ = false; estop_confirmed_ = false;
-        step();
+        end_drive(Drive::ESTOP, false); last_reason_ = Ev::ESTOP;
+        zero_while_stale_ = false; hold_on_return_ = false; undo_guided_until_ms_ = 0;
+        slots_.clear(); out_->cancel_all();
+        estop_tx_done_ = false; estop_confirmed_ = false;
+        sp_sent_ = false; kick_ = true;
     }
     leave();
 }
@@ -477,10 +580,10 @@ Refuse Terminator::set_mode(uint32_t mode, uint64_t now) {
     else if (link_ != Link::UP) r = Refuse::LINK;
     else if (driving(drive_) && mode != HOLD) r = Refuse::BUSY;
     else if (mode == HOLD) {
-        if (driving(drive_)) { drive_ = Drive::IDLE; out_v_ = out_w_ = 0; have_cmd_ = false; zero_until_ms_ = now_ + 1000; }
-        purge_drive_requests();
-        request(kCmdSetMode, 1, float(HOLD), cfg_.ack_tries);
+        if (driving(drive_)) end_drive(Drive::IDLE, true);
+        else { purge_drive_requests(); request(kCmdSetMode, 1, float(HOLD), cfg_.ack_tries); }
     } else {
+        other_mode_asked_ = true; other_mode_ms_ = now_;
         request(kCmdSetMode, 1, float(mode), 1);
     }
     leave();
@@ -488,12 +591,13 @@ Refuse Terminator::set_mode(uint32_t mode, uint64_t now) {
 }
 
 void Terminator::tick(uint64_t now) {
-    enter(now);
+    enter(now);                                          // a late tick is noticed here
+    last_tick_ms_ = now_; ticked_ = true;
     step();
     leave();
 }
 
-void Terminator::step() {
+void Terminator::check_deadlines() {
     // --- the link (rule 2). Any frame of the autopilot shows it lives; the heartbeat carries mode and
     // arming, so its own age is bounded too.
     if (link_ != Link::DOWN) {
@@ -501,6 +605,31 @@ void Terminator::step() {
         if (link_ != Link::STALE && (quiet > cfg_.stale_ms || age(vs_.hb_ms) > cfg_.hb_stale_ms)) set_link(Link::STALE);
         if (link_ == Link::STALE && quiet > cfg_.down_ms) set_link(Link::DOWN);
     }
+    if (!driving(drive_)) return;
+    // --- our own ticks: while we stood still nobody checked anything, and the autopilot heard nothing
+    const uint64_t gap = ticked_ ? age(last_tick_ms_) : 0;
+    if (gap >= cfg_.cmd_fresh_ms) {
+        stop_driving(Drive::IDLE, Ev::CMD_HOLD, true, int32_t(std::min<uint64_t>(gap, 0x7FFFFFFF)), "the connector stood still");
+        return;
+    }
+    if (drive_ == Drive::ENGAGING) {
+        if (age(engage_ms_) > cfg_.engage_timeout_ms) stop_driving(Drive::IDLE, Ev::ENGAGE_FAILED, vs_.mode == GUIDED);
+        return;
+    }
+    // --- the reports the rules need
+    const bool heard = age(vs_.rx_ms) < 500;
+    if (heard && (!rc_fresh() || (cfg_.hz_ekf > 0 && age(vs_.ekf_ms) > cfg_.data_stale_ms))) {
+        stop_driving(Drive::IDLE, Ev::DATA_STALE, true);
+        return;
+    }
+    // --- the command (rule 1)
+    const uint64_t a = age(have_cmd_ ? cmd_ms_ : active_ms_);
+    if (a >= (have_cmd_ ? cfg_.cmd_fresh_ms : cfg_.first_cmd_ms))
+        stop_driving(Drive::IDLE, Ev::CMD_HOLD, true, int32_t(a), have_cmd_ ? "no new command" : "no first command");
+}
+
+void Terminator::step() {
+    kick_ = false;
     if (link_ == Link::SYNC) {
         const Stream* a = stream(mav::Attitude::ID);
         if ((a && a->seen && a->rx_ms >= link_since_) || age(link_since_) > 2000) set_link(Link::UP);
@@ -509,40 +638,22 @@ void Terminator::step() {
     if (!hb_sent_ || age(last_hb_tx_) >= cfg_.hb_period_ms) {
         mav::Heartbeat hb;
         hb.type = 18; hb.autopilot = kAutopilotInvalid; hb.system_status = 4; hb.mavlink_version = 3;
-        tx(hb); last_hb_tx_ = now_; hb_sent_ = true;
+        tx(hb, Out::CONTROL, kKeyHeartbeat, kNever); last_hb_tx_ = now_; hb_sent_ = true;
     }
     if (zero_while_stale_ && link_ == Link::STALE && age(stale_hold_ms_) >= 1000) {
         stale_hold_ms_ = now_;
-        mav::CommandLong m;
-        m.target_system = vs_.vsysid; m.target_component = vs_.vcompid;
-        m.command = kCmdSetMode; m.param1 = 1; m.param2 = float(HOLD);
-        tx(m);
+        tx_command(kCmdSetMode, 1, float(HOLD), 0, key_of(kCmdSetMode), true, kNever);
     }
 
-    // --- the drive state (rules 1, 4, 6)
-    if (drive_ == Drive::ENGAGING) {
-        if (guided_acked_ && vs_.mode == GUIDED && vs_.hb_ms >= engage_ms_) {
+    // --- the handshake: GUIDED acknowledged and shown, and everything the engage asked for still true
+    if (drive_ == Drive::ENGAGING && guided_acked_ && vs_.mode == GUIDED && vs_.hb_ms >= engage_ms_) {
+        const Refuse r = engage_blocked();
+        if (r != Refuse::OK) {
+            stop_driving(Drive::IDLE, Ev::ENGAGE_FAILED, true, int32_t(r), to_string(r));
+        } else {
             // commands from before this instant are forgotten: only a new one moves the chair
             drive_ = Drive::ACTIVE; active_ms_ = now_; have_cmd_ = false; out_v_ = out_w_ = 0;
             emit(Ev::ENGAGED);
-        } else if (age(engage_ms_) > cfg_.engage_timeout_ms) {
-            stop_driving(Drive::IDLE, Ev::ENGAGE_FAILED, vs_.mode == GUIDED);
-        }
-    }
-    if (drive_ == Drive::ACTIVE || drive_ == Drive::ZEROING) {
-        const bool heard = age(vs_.rx_ms) < 500;
-        if (!vs_.armed) stop_driving(Drive::YIELDED, Ev::YIELD_DISARMED, false);
-        else if (vs_.mode != GUIDED) stop_driving(Drive::YIELDED, Ev::YIELD_MODE, false);
-        else if (heard && !rc_fresh()) stop_driving(Drive::IDLE, Ev::DATA_STALE, true);
-        else if (rc_fresh() && !sticks_neutral()) stop_driving(Drive::YIELDED, Ev::YIELD_STICKS, true);
-        else if (heard && cfg_.hz_ekf > 0 && age(vs_.ekf_ms) > cfg_.data_stale_ms) stop_driving(Drive::IDLE, Ev::DATA_STALE, true);
-        else {
-            const uint64_t a = age(have_cmd_ ? cmd_ms_ : active_ms_);
-            if (a > cfg_.cmd_hold_ms) stop_driving(Drive::IDLE, Ev::CMD_HOLD, true);
-            else if (have_cmd_ && a > cfg_.cmd_fresh_ms) {
-                if (drive_ == Drive::ACTIVE) emit(Ev::CMD_STALE);
-                drive_ = Drive::ZEROING;
-            } else if (have_cmd_) drive_ = Drive::ACTIVE;
         }
     }
     if (drive_ == Drive::ESTOP && !estop_confirmed_ && link_ != Link::DOWN &&
@@ -551,13 +662,11 @@ void Terminator::step() {
         estop_tx_done_ = true; estop_tx_ms_ = now_;
         for (const auto& [c, p1, p2] : {std::tuple<uint16_t, float, float>{kCmdArm, 0.0f, kForceMagic},
                                         {kCmdSetMode, 1.0f, float(HOLD)}}) {
-            mav::CommandLong m;
-            m.target_system = vs_.vsysid; m.target_component = vs_.vcompid;
-            m.command = c; m.param1 = p1; m.param2 = p2;
-            tx(m);
+            tx_command(c, p1, p2, 0, key_of(c), true, kNever);
         }
     }
     pump_commands();
+    kick_ = false;
 
     // --- the setpoint stream
     if (link_ != Link::DOWN && (!sp_sent_ || age(last_sp_tx_) >= cfg_.setpoint_period_ms)) {
@@ -567,10 +676,8 @@ void Terminator::step() {
             out_v_ = slew(out_v_, cmd_v_, cfg_.accel_max, cfg_.decel_max, dt);
             out_w_ = slew(out_w_, cmd_w_, cfg_.alpha_max, cfg_.alpha_max, dt);
             send_setpoint(out_v_, out_w_);
-        } else if (drive_ == Drive::ACTIVE || drive_ == Drive::ZEROING) {
-            out_v_ = slew(out_v_, 0, cfg_.accel_max, cfg_.decel_max, dt);
-            out_w_ = slew(out_w_, 0, cfg_.alpha_max, cfg_.alpha_max, dt);
-            send_setpoint(out_v_, out_w_);
+        } else if (drive_ == Drive::ACTIVE) {
+            send_setpoint(0, 0);                       // engaged, no command yet
         } else if ((drive_ == Drive::ESTOP && !estop_confirmed_) || zero_while_stale_ || now_ < zero_until_ms_) {
             send_setpoint(0, 0);
         }

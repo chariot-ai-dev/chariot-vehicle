@@ -21,9 +21,10 @@ struct FakeRover {
     std::map<uint32_t, float> interval_us;      // SET_MESSAGE_INTERVAL as received
     std::map<uint32_t, uint64_t> last_tx;
     // what it received
-    std::vector<mav::CommandLong> cmds;
+    std::vector<mav::CommandLong> cmds; std::vector<uint64_t> cmd_ms;
     std::vector<mav::SetPositionTargetLocalNed> sps; uint64_t last_sp_ms = 0;
-    int hb_rx = 0, foreign_ids = 0; uint8_t hb_comp = 0, hb_sys = 0;
+    // misdirected: to another address, or a mode without the custom-mode flag
+    int hb_rx = 0, foreign_ids = 0, misdirected = 0; uint8_t hb_comp = 0, hb_sys = 0;
     uint8_t hb_type = 10; bool no_hb = false;
     mav::Parser parser; uint8_t seq = 0; uint64_t last_hb = 0; bool hb_sent = false;
     std::vector<uint8_t> out;
@@ -39,10 +40,13 @@ struct FakeRover {
                 f.msgid != mav::CommandLong::ID) ++foreign_ids;
             if (f.msgid == mav::Heartbeat::ID) { ++hb_rx; hb_comp = f.compid; hb_sys = f.sysid; }
             else if (f.msgid == mav::SetPositionTargetLocalNed::ID) {
-                sps.push_back(mav::SetPositionTargetLocalNed::unpack(f.payload)); last_sp_ms = now;
+                auto p = mav::SetPositionTargetLocalNed::unpack(f.payload);
+                if (p.target_system != 1 || p.target_component != 1) { ++misdirected; return; }
+                sps.push_back(p); last_sp_ms = now;
             } else if (f.msgid == mav::CommandLong::ID) {
                 auto c = mav::CommandLong::unpack(f.payload);
-                cmds.push_back(c);
+                if (c.target_system != 1 || c.target_component != 1 || (c.command == 176 && c.param1 != 1)) { ++misdirected; return; }
+                cmds.push_back(c); cmd_ms.push_back(now);
                 if (ignore_cmds) return;
                 uint8_t result = 0;
                 if (c.command == 176) { if (refuse_mode) result = 4; else mode = uint32_t(c.param2); }
@@ -90,6 +94,7 @@ struct Rig {
     Terminator t;
     explicit Rig(Config c = {}, uint64_t t0 = 1000) : now(t0), t(c, [this](const uint8_t* d, size_t k) { r.rx(d, k, now); },
                                     [this](const Event& e) { evs.push_back(e); }) {}
+    ~Rig() { CHECK_EQ(r.misdirected, 0); }
     void run(uint64_t ms) {
         for (uint64_t end = now + ms; now < end; now += 10) {
             r.step(now);
@@ -101,7 +106,7 @@ struct Rig {
     // link up, armed in HOLD, engaged in GUIDED
     void up() { run(1500); }
     void armed() { up(); CHECK(t.arm(now) == Refuse::OK); run(1200); }   // the next heartbeat shows it
-    void engaged() { armed(); CHECK(t.engage(now) == Refuse::OK); run(1300); }
+    void engaged() { armed(); CHECK(t.engage(now) == Refuse::OK); run(1200); }
     uint32_t seq = 0;
     void drive(float v, float w, uint64_t ms) {
         for (uint64_t end = now + ms; now < end;) { t.set_cmd(v, w, ++seq, now); run(50); }
@@ -229,18 +234,14 @@ TEST(commands_are_clamped) {
     CHECK_NEAR(g.r.sps.back().vx, -1.0, 1e-5);
 }
 
-TEST(rule1_stale_command_zero_then_hold) {
-    Rig g; g.engaged(); g.drive(0.5f, 0, 1500);
+TEST(rule1_no_command_for_300_ms_is_hold) {
+    Rig g; g.engaged(); g.drive(0.5f, 0, 1500);       // the last command is 50 ms old here
     size_t n0 = g.r.sps.size();
-    g.run(450);                                       // no command for 450 ms
-    CHECK(g.t.drive() == Drive::ZEROING); CHECK_EQ(g.count(Ev::CMD_STALE), 1);
-    CHECK(g.r.sps.size() > n0);                       // zero keeps streaming
-    CHECK(g.r.sps.back().vx < 0.5f);                  // decelerating
-    g.run(250);
-    CHECK_NEAR(g.r.sps.back().vx, 0, 1e-6);           // 2.5 m/s^2: stopped within 200 ms more
-    g.run(600);                                       // past 1 s
-    CHECK(g.t.drive() == Drive::IDLE); CHECK_EQ(g.count(Ev::CMD_HOLD), 1);
-    CHECK_EQ(g.r.mode, uint32_t(HOLD));
+    g.run(250); CHECK(g.t.drive() == Drive::ACTIVE); CHECK_EQ(g.count(Ev::CMD_HOLD), 0);
+    g.run(10);                                        // the tick at 300 ms
+    CHECK(g.t.drive() == Drive::IDLE); CHECK_EQ(g.count(Ev::CMD_HOLD), 1); CHECK_EQ(g.count(Ev::CMD_STALE), 0);
+    CHECK_EQ(g.r.mode, uint32_t(HOLD)); CHECK_NEAR(g.r.sps.back().vx, 0, 1e-9);
+    for (auto& e : g.evs) if (e.kind == Ev::CMD_HOLD) CHECK_EQ(e.value, 300);
     // a new command does NOT resume: a new engage is needed
     g.run(1500); size_t n1 = g.r.sps.size();
     g.drive(0.5f, 0, 1000);
@@ -248,11 +249,9 @@ TEST(rule1_stale_command_zero_then_hold) {
     for (size_t i = n0; i < g.r.sps.size(); ++i) CHECK(g.r.sps[i].vx <= 0.5f);
 }
 
-TEST(rule1_short_gap_recovers) {
+TEST(rule1_a_shorter_gap_drives_on) {
     Rig g; g.engaged(); g.drive(0.5f, 0, 1000);
-    g.run(500);
-    CHECK(g.t.drive() == Drive::ZEROING);
-    g.drive(0.5f, 0, 1000);
+    for (int i = 0; i < 5; ++i) { g.run(240); g.drive(0.5f, 0, 50); }      // 290 ms from command to command
     CHECK(g.t.drive() == Drive::ACTIVE); CHECK_NEAR(g.r.sps.back().vx, 0.5, 1e-5);
     CHECK_EQ(g.r.mode, uint32_t(GUIDED));
 }
@@ -270,8 +269,8 @@ TEST(old_and_repeated_sequence_numbers_are_dropped) {
     g.t.set_cmd(0.9f, 0, 100, g.now); g.t.set_cmd(0.9f, 0, 99, g.now);     // repeated, old
     g.run(100);
     for (auto& s : g.r.sps) CHECK(s.vx <= 0.5f + 1e-6f);
-    g.run(300);                                       // and they do not refresh the command either
-    CHECK(g.t.drive() == Drive::ZEROING);
+    g.run(120);                                       // and they do not refresh the command either
+    CHECK(g.t.drive() == Drive::IDLE); CHECK_EQ(g.count(Ev::CMD_HOLD), 1);
 }
 
 TEST(non_finite_command_is_ignored) {
@@ -286,6 +285,25 @@ TEST(ackermann_command_becomes_a_yaw_rate) {
     for (int i = 0; i < 40; ++i) { g.t.set_cmd_ackermann(0.5f, 0.3f, 0.6f, ++g.seq, g.now); g.run(50); }
     CHECK_NEAR(g.r.sps.back().vx, 0.5, 1e-5);
     CHECK_NEAR(g.r.sps.back().yaw_rate, -0.5 * std::tan(0.3) / 0.6, 1e-5);   // steer + left = yaw rate - (NED)
+}
+
+TEST(signs_forward_reverse_and_in_place) {
+    auto out = [](float v, float steer_or_w, bool ack) {
+        Rig g; g.engaged();
+        for (int i = 0; i < 40; ++i) {
+            if (ack) g.t.set_cmd_ackermann(v, steer_or_w, 0.6f, ++g.seq, g.now); else g.t.set_cmd(v, steer_or_w, ++g.seq, g.now);
+            g.run(50);
+        }
+        CHECK(g.t.drive() == Drive::ACTIVE);
+        return g.r.sps.back();
+    };
+    const double w = 0.5 * std::tan(0.3) / 0.6;
+    auto s = out(0.5f, 0.3f, true);  CHECK_NEAR(s.vx, 0.5, 1e-5);  CHECK_NEAR(s.yaw_rate, -w, 1e-5);
+    s = out(-0.5f, 0.3f, true);      CHECK_NEAR(s.vx, -0.5, 1e-5); CHECK_NEAR(s.yaw_rate, w, 1e-5);     // reversing turns the other way
+    s = out(0, 0.3f, true);          CHECK_NEAR(s.vx, 0, 1e-9);    CHECK_NEAR(s.yaw_rate, 0, 1e-9);
+    s = out(0, 0.4f, false);         CHECK_NEAR(s.vx, 0, 1e-9);    CHECK_NEAR(s.yaw_rate, -0.4, 1e-5);  // a twist turns in place
+    s = out(0, -0.4f, false);        CHECK_NEAR(s.yaw_rate, 0.4, 1e-5);
+    s = out(-0.5f, 0.4f, false);     CHECK_NEAR(s.vx, -0.5, 1e-5); CHECK_NEAR(s.yaw_rate, -0.4, 1e-5);
 }
 
 TEST(rule2_autopilot_silent) {
@@ -783,11 +801,13 @@ TEST(pinned_stick_yield_requests_hold_and_can_undo_a_switch_to_manual) {
 // 4. A link that goes stale while driving: HOLD at once, then every second with zero setpoints, until DOWN.
 TEST(pinned_stale_link_hold_is_repeated_each_second_until_down) {
     Rig g; g.engaged(); g.drive(0.5f, 0, 1000);
-    g.r.silent = true; g.r.cmds.clear();
+    g.r.silent = true; g.r.cmds.clear(); g.r.cmd_ms.clear();
     g.drive(0.5f, 0, 7000);
     CHECK(g.t.link() == Link::DOWN);
     CHECK_EQ(g.r.count_cmd(176, HOLD), 4);                          // about 1.5, 2.5, 3.5 and 4.5 s after the last frame
     CHECK_EQ(g.r.count_cmd(176), 4); CHECK_EQ(g.r.count_cmd(400), 0);
+    std::vector<uint64_t> at; for (size_t i = 0; i < g.r.cmds.size(); ++i) if (g.r.cmds[i].command == 176) at.push_back(g.r.cmd_ms[i]);
+    for (size_t i = 1; i < at.size(); ++i) CHECK_EQ(at[i] - at[i - 1], uint64_t(1000));
     const size_t n = g.r.sps.size(); g.drive(0.5f, 0, 2000); CHECK_EQ(g.r.sps.size(), n);
     // while the passenger drives (we were not driving), a stale link sends no HOLD
     Rig h; h.r.mode = MANUAL; h.r.armed = true; h.up(); h.r.cmds.clear(); h.r.silent = true; h.run(7000);

@@ -18,3 +18,24 @@
 | Archive pointer | perotheia-packages/chariot_ws stays as is until migration acceptance. |
 
 Open, carried over unchanged: see README, "Behaviours to know" and "Gaps carried over".
+
+## Behaviour changed since the import
+
+One entry per changed behaviour, with the unit test that records it.
+
+### 2026-12-29: stops and authority
+
+| Before | Now | Reason | Tests |
+|---|---|---|---|
+| No command for 300 ms: ramp to zero, still engaged. For 1 s: HOLD. A command within the second moved the chair again (`CMD_STALE`, ZEROING) | A gap of 300 ms or more ends driving with HOLD (`CMD_HOLD`, value = the gap). `CMD_STALE` and ZEROING no longer occur. `cmd_hold_ms` is gone; `first_cmd_ms` (1 s) bounds the wait for the first command after an engage | Owner's rule: a gap is a stop, never an automatic resume; the controller has the same limit | `rule1_no_command_for_300_ms_is_hold` (was `rule1_stale_command_zero_then_hold`), `rule1_a_shorter_gap_drives_on` (was `rule1_short_gap_recovers`), `old_and_repeated_sequence_numbers_are_dropped`, `a_command_gap_of_300_ms_is_a_stop` |
+| A late command hid the gap before it; a paused connector drove on | Deadlines are settled before new data counts. 300 ms without a tick ends driving. Reports are dated when they are read | A gap must not disappear because its end arrived | `a_paused_connector_does_not_drive_on`, `a_pause_counts_although_commands_seem_to_flow`, `data_carries_the_time_it_was_read`, `a_link_gap_is_noticed_although_the_link_is_back` |
+| Unsent setpoints queued up to 2 KiB and left before a stop, or instead of it | Rule 8 | The controller dates a setpoint on arrival: an old one is a new order | `estop_after_a_blocked_channel_is_the_first_thing_that_leaves`, `every_end_of_driving_drops_the_motion_that_has_not_left`, `a_setpoint_expires_in_the_queue`, `a_setpoint_never_outlives_its_command`, `a_half_sent_setpoint_is_not_valid_after_a_stop`, `a_superseded_request_never_leaves`, `outbox_*` |
+| A request's repetitions ran out while the channel was blocked | They count from when the request has left | A HOLD that never left was reported as unanswered and given up | `a_stop_waits_for_the_channel_and_is_not_used_up` |
+| A reopened channel went on as ACTIVE. A closed one became STALE after 1.5 s and DOWN after 5 s | Rule 9. `LINK_STALE` and `LINK_DOWN` come at once, together | The vehicle on the new connection is not known to be the one we were driving | `a_reopened_channel_does_not_drive_on`, `a_connection_replaced_within_one_tick_is_noticed`, `bytes_requests_and_samples_of_the_old_connection_are_gone`, `an_unconfirmed_estop_goes_out_on_the_new_connection`, `a_hold_that_was_not_answered_is_asked_again_on_the_new_connection` |
+| Reports heard while the link was DOWN counted for the next engage | They do not | The same | `reports_heard_while_the_link_was_down_do_not_count` |
+| A disarm request left the drive active until a heartbeat showed it | It ends driving at once, with HOLD, since the autopilot may refuse the disarm. An engage needs a later heartbeat that shows armed | Who asks for a disarm does not want another setpoint | `disarm_ends_driving_at_once`, `disarm_during_the_handshake_cancels_it`, `engage_after_disarm_needs_a_heartbeat_that_shows_armed`, `engage_after_our_own_mode_change_needs_a_heartbeat_that_shows_hold` |
+| Arm and GUIDED left under conditions checked earlier | Checked again when they leave and when the engage becomes active. Withdrawn: `ACK_TIMEOUT` or `ENGAGE_FAILED` with the refusal in `value` and text | The conditions may have ended meanwhile | `conditions_are_checked_again_when_a_request_leaves`, `conditions_are_checked_again_at_activation` |
+| A takeover counted if it was still there at the next tick, and not during the handshake | It counts on receipt, in both | A short grip of the stick is a takeover | `a_takeover_counts_even_if_it_is_over_in_the_same_batch`, `a_takeover_during_the_handshake_ends_it` |
+| A disengage cleared YIELDED | Only RELEASE does | Rule 4 | `only_release_ends_a_yield` |
+
+The `pinned_*` cases still pass; `pinned_stale_link_hold_is_repeated_each_second_until_down` now also checks the second.
