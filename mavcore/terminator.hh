@@ -98,7 +98,7 @@ struct Config {
     uint32_t stop_slow_ms = 1000;    // a stop without effect: ack_tries times every ack_timeout_ms, then this often
     uint32_t partial_ms = 400;          // the rest of a frame comes within this time (280 bytes at 9600 baud: 292), or it was none
     uint32_t stop_unheard_ms = 10000;   // without a heartbeat, a stop that stands is sent for this long, then not until one comes
-    uint32_t echo_ms = 1000;            // an ATTITUDE read longer ago does not date a setpoint
+    uint32_t echo_ms = 1000;            // an ATTITUDE read this long ago dates no setpoint, and without one nothing moves
     uint32_t refused_quiet_ms = 2100;    // after a refused mode request: the controller wants 2 s without one
     uint32_t data_stale_ms = 1500;   // RC and EKF reports older than this are unknown, not "fine"
     float    v_max = 1.0f;           // m/s      (rule 7)
@@ -281,6 +281,7 @@ private:
     bool wanted() const;               // out_: still right?
     void begun(); void finished(); void refused();
     uint32_t date(uint64_t made_ms) const;
+    bool datable() const { return !echoes_.empty() && age(echoes_.back().read_ms) < cfg_.echo_ms; }
     void echo(uint32_t stamp);         // an ATTITUDE: the controller's clock
     template <class M> void build(Frame::What what, const M& m);
     void build_command(Frame::What what, uint16_t cmd, float p1, float p2, uint8_t confirmation);

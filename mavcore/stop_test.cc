@@ -985,7 +985,7 @@ TEST(the_normal_requests_carry_the_custom_mode_flag) {
 // ---- 8. the date in a setpoint: the controller's own clock, echoed ---------------------------------------------
 
 namespace {
-// what the chair's controller does with a date: 0 is none, 300 ms is the oldest, 20 ms ahead the youngest
+// what the chair's controller does with a date: 0 is refused, 300 ms is the oldest, 20 ms ahead the youngest
 bool taken(uint32_t ctl, uint32_t date) { const int32_t a = int32_t(ctl - date); return date != 0 && a >= -20 && a <= 300; }
 }  // namespace
 
@@ -999,15 +999,15 @@ TEST(a_setpoint_carries_the_controllers_time_of_its_command) {
             for (size_t i = n; i < b.sps().size(); ++i) {
                 const Got g = b.sps()[i]; (taken(b.ctl(), g.date) ? ok : no)++;
                 const uint64_t made = s < 1200 ? 1020 : s / 200 * 200;             // of the command, not of the sending
-                CHECK(int32_t(uint32_t(long(made) - lead) - g.date) >= 0 && int32_t(uint32_t(long(made) - lead) - g.date) <= 1);
+                const uint32_t want = uint32_t(long(made) - lead); CHECK_EQ(g.date, want ? want : 1u);
             }
         }
         CHECK(ok > 50); CHECK_EQ(no, 0);
         // a stop's zero is made now
-        b.got.clear(); b.at(4010); b.t.disengage(b.now); CHECK_EQ(b.sps().size(), size_t(1)); CHECK(b.sps().empty() || b.ctl() - check::nth(b.sps(), 0).date <= 1u);
+        b.got.clear(); b.at(4010); b.t.disengage(b.now); CHECK_EQ(b.sps().size(), size_t(1)); CHECK_EQ(check::nth(b.sps(), 0).date, b.ctl());
     }
     Bench z; z.lead = 1100; z.active(); z.at(1100); z.att(); z.got.clear(); z.t.disengage(z.now);       // exactly 0 would mean: no date
-    CHECK_EQ(z.sps().size(), size_t(1)); CHECK_EQ(check::nth(z.sps(), 0).date, 0xFFFFFFFFu);
+    CHECK_EQ(z.sps().size(), size_t(1)); CHECK_EQ(check::nth(z.sps(), 0).date, 1u);
 }
 
 TEST(a_date_is_never_younger_than_its_command) {
@@ -1015,10 +1015,10 @@ TEST(a_date_is_never_younger_than_its_command) {
     auto late = [](Bench& b, uint64_t delay) { b.att(uint32_t(b.now - delay)); };
     Bench b; b.active(); b.got.clear(); b.at(1100); late(b, 3); b.at(1200); late(b, 80); b.at(1290); late(b, 0); b.at(1300); late(b, 8); b.t.disengage(b.now);
     CHECK_EQ(check::nth(b.sps(), 0).date, 1300u);
-    // 1000 ms after it was read the best one still counts; then the next best
-    for (uint64_t at : {uint64_t(2100), uint64_t(2101)}) {
+    // 999 ms after it was read the best one still counts; then the next best
+    for (uint64_t at : {uint64_t(2099), uint64_t(2100)}) {
         Bench c; c.up(); c.at(1100); late(c, 5); for (uint64_t s = 1250; s <= 2050; s += 50) { c.at(s); late(c, s == 2000 ? 40 : 90); }
-        c.got.clear(); c.at(at); c.t.estop(c.now); CHECK_EQ(c.sps().size(), size_t(1)); CHECK_EQ(check::nth(c.sps(), 0).date, uint32_t(at == 2100 ? at - 5 : at - 40));
+        c.got.clear(); c.at(at); c.t.estop(c.now); CHECK_EQ(c.sps().size(), size_t(1)); CHECK_EQ(check::nth(c.sps(), 0).date, uint32_t(at == 2099 ? at - 5 : at - 40));
     }
     // read at 1100, handled at 1150: the time of the reading counts
     Bench d; d.active(); d.got.clear(); d.at(1100); d.arrives([&] { late(d, 0); }); d.at(1150); d.t.poll(d.now); d.tick(); d.t.disengage(d.now); CHECK_EQ(check::last(d.sps()).date, 1150u);
@@ -1041,18 +1041,27 @@ TEST(whatever_the_delays_no_date_is_younger_than_its_command) {
             const size_t n = b.sps().size(); b.tick();
             for (size_t i = n; i < b.sps().size(); ++i) {
                 const Got g = b.sps()[i]; if (!g.date || g.vx == 0) continue;
-                ++dated; CHECK(int32_t(uint32_t(long(made) - b.lead) - g.date) >= 0); CHECK(int32_t(uint32_t(long(made) - b.lead) - g.date) <= 400);
+                ++dated; CHECK(int32_t(uint32_t(long(made) - b.lead) - g.date) >= 0 || (g.date == 1 && uint32_t(long(made) - b.lead) == 0)); CHECK(int32_t(uint32_t(long(made) - b.lead) - g.date) <= 400);
             }
         }
     }
     CHECK(dated > 3000);
 }
 
-TEST(without_a_report_of_the_last_second_there_is_no_date) {
-    Bench b; b.active(); b.at(1100); b.att(); for (uint64_t s = 1110; s <= 2200; s += 10) { b.at(s); if (s % 50 == 0) { b.hb(GUIDED, true); b.rc(); b.ekf(); b.cmd(0.5f, uint32_t(s)); } b.tick(); }
-    CHECK(b.t.drive() == Drive::ACTIVE); int dated = 0, none = 0;
-    for (auto& g : b.sps()) { if (g.ms <= 2100) CHECK(g.date != 0); if (g.ms > 2100) CHECK_EQ(g.date, 0u); (g.date ? dated : none)++; }
-    CHECK(dated > 10 && none >= 1);
+TEST(without_a_report_of_the_last_second_the_drive_ends) {
+    // everything else goes on: heartbeats, sticks, EKF, commands
+    auto others = [](Bench& b, uint64_t end) { for (uint64_t s = b.now + 10; s <= end; s += 10) { b.at(s); if (s % 50 == 0) { b.dates = false; b.good(b.t.state().mode); b.cmd(0.5f, uint32_t(s)); } b.tick(); } };
+    Bench b; b.active(); b.at(1100); b.good(GUIDED); others(b, 2090); CHECK(b.t.drive() == Drive::ACTIVE); b.got.clear(); b.at(2099); b.tick(); CHECK(b.t.drive() == Drive::ACTIVE);
+    b.at(2100); b.tick(); CHECK(b.t.drive() == Drive::IDLE); CHECK_EQ(b.count(Ev::DATA_STALE), 1); CHECK_EQ(b.cmds(176, float(HOLD)), 1);
+    const size_t n = b.sps().size(); others(b, 2400); CHECK(b.sps().size() > n); CHECK_EQ(b.moving(n), 0);
+    for (auto& g : b.sps()) if (g.vx != 0) CHECK(g.date != 0);
+    for (size_t k = n; k < b.sps().size(); ++k) CHECK_EQ(b.sps()[k].date, 0u);        // the zeros go out all the same
+    // it does not go on by itself, and no engage begins without one
+    b.at(2410); b.hb(HOLD, true); b.att(); others(b, 2600); CHECK(b.t.drive() == Drive::IDLE);
+    others(b, 3500); CHECK(b.t.engage(b.now) == Refuse::STALE_DATA); b.att(); CHECK(b.t.engage(b.now) == Refuse::OK);
+    // one that comes to its end while the handshake is going on
+    Bench h; h.up(); h.at(1900); h.dates = false; h.good(HOLD); h.tick(); CHECK(h.t.engage(h.now) == Refuse::OK); h.tick(); h.at(1950); h.ack(176); h.at(2010); h.hb(GUIDED, true); h.tick();
+    CHECK(h.t.drive() == Drive::IDLE); CHECK_EQ(h.moving(), 0); CHECK_EQ(h.cmds(176, float(HOLD)), 1);
     // a new connection starts without one, whatever the old one had
     Bench c; c.active(); c.at(1100); c.att(); c.reopen(); c.got.clear(); c.at(1110); c.tick(); CHECK(!c.sps().empty()); for (auto& g : c.sps()) CHECK_EQ(g.date, 0u);
     c.at(1200); c.good(GUIDED); c.at(1260); c.tick(); CHECK_EQ(check::last(c.sps()).date, 1260u);

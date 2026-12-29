@@ -77,7 +77,7 @@ TEST(reports_expire_although_the_link_is_quiet) {
     Bench b; b.active(); b.at(1100); b.rc(); b.ekf(); b.cmd(0.5f, 2); b.tick();
     for (uint64_t s = 1110; s <= 2700; s += 10) {
         b.at(s); if (s == 2000) b.hb(GUIDED, true);
-        if (s % 100 == 0) b.cmd(0.5f, uint32_t(s));
+        if (s % 100 == 0) { b.cmd(0.5f, uint32_t(s)); b.att(); }
         const size_t n = b.sps().size(); b.tick();
         if (s > 2600) { CHECK(b.t.drive() == Drive::IDLE); CHECK_EQ(b.moving(n), 0); } else CHECK(b.t.drive() == Drive::ACTIVE);
     }

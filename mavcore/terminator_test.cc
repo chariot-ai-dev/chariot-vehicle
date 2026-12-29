@@ -742,8 +742,8 @@ TEST(stale_link_zeros_and_hold_until_down) {
     Rig g; g.engaged(); g.drive(0.5f, 0, 1000);
     g.r.silent = true; g.r.cmds.clear(); g.r.mode = GUIDED;
     size_t n = 0; g.r.ignore_cmds = true;
-    g.drive(0.5f, 0, 1550); n = g.r.sps.size();
-    g.drive(0.5f, 0, 3000);                                 // STALE: zeros for half a second, HOLD goes on
+    g.drive(0.5f, 0, 1050); n = g.r.sps.size();             // 1 s without an ATTITUDE ends the drive, STALE comes later
+    g.drive(0.5f, 0, 3000);                                 // zeros for half a second, HOLD goes on
     CHECK(g.r.sps.size() >= n + 7 && g.r.sps.size() <= n + 11); CHECK_EQ(nonzero_sps(g.r, n), 0);
     CHECK(g.r.count_cmd(176, HOLD) >= 3); CHECK_EQ(g.r.count_cmd(176, GUIDED), 0); CHECK_EQ(g.r.count_cmd(400), 0);
 }
@@ -806,8 +806,8 @@ TEST(pinned_stale_link_hold_is_repeated_for_ten_seconds) {
     g.r.silent = true; g.r.cmds.clear(); g.r.cmd_ms.clear();
     g.drive(0.5f, 0, 7000);
     CHECK(g.t.link() == Link::DOWN);
-    CHECK_EQ(g.r.count_cmd(176, HOLD), 7);                          // about 1.5, 2, 2.5, 3.5 ... 6.5 s after the last frame
-    CHECK_EQ(g.r.count_cmd(176), 7); CHECK_EQ(g.r.count_cmd(400), 0);
+    CHECK_EQ(g.r.count_cmd(176, HOLD), 8);                          // about 1 (no ATTITUDE), 1.5, 2, 3 ... 7 s after the last frame
+    CHECK_EQ(g.r.count_cmd(176), 8); CHECK_EQ(g.r.count_cmd(400), 0);
     std::vector<uint64_t> at; for (size_t i = 0; i < g.r.cmds.size(); ++i) if (g.r.cmds[i].command == 176) at.push_back(g.r.cmd_ms[i]);
     for (size_t i = 1; i < at.size(); ++i) CHECK_EQ(at[i] - at[i - 1], uint64_t(i < 3 ? 500 : 1000));
     const size_t n = g.r.sps.size(); g.drive(0.5f, 0, 2000); CHECK_EQ(g.r.sps.size(), n);

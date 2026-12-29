@@ -177,12 +177,12 @@ void Terminator::build_command(Frame::What what, uint16_t cmd, float p1, float p
 }
 
 // The controller's clock at made_ms, for it judges the age with its own. A report was stamped before we read it: that
-// makes the result older than the truth, never younger. 0: no report of the last second, so no date.
+// makes the result older than the truth, never younger. 0: no report of the last second, so no date; nothing moves then.
 uint32_t Terminator::date(uint64_t made_ms) const {
     for (const Echo& e : echoes_) {
-        if (age(e.read_ms) > cfg_.echo_ms) continue;
+        if (age(e.read_ms) >= cfg_.echo_ms) continue;
         const uint32_t t = e.ahead + uint32_t(made_ms);
-        return t ? t : 0xFFFFFFFF;                     // 0 is no date: 1 ms older
+        return t ? t : 1;                              // 0 is no date
     }
     return 0;
 }
@@ -193,7 +193,7 @@ void Terminator::echo(uint32_t stamp) {
     echo_last_ = stamp;
     const Echo e{stamp - uint32_t(rx_now_), rx_now_};
     while (!echoes_.empty() && int32_t(e.ahead - echoes_.back().ahead) >= 0) echoes_.pop_back();
-    while (!echoes_.empty() && age(echoes_.front().read_ms) > cfg_.echo_ms) echoes_.pop_front();
+    while (!echoes_.empty() && age(echoes_.front().read_ms) >= cfg_.echo_ms) echoes_.pop_front();
     echoes_.push_back(e);
 }
 
@@ -958,6 +958,7 @@ Refuse Terminator::engage_blocked() const {
     if (other_mode_asked_ && vs_.hb_ms <= other_mode_ms_) return Refuse::MODE;
     if (!vs_.armed) return Refuse::NOT_ARMED;
     if (vs_.system_status >= kStatusCritical) return Refuse::FAILSAFE;
+    if (!datable()) return Refuse::STALE_DATA;
     const Refuse e = ekf_state();
     return e != Refuse::OK ? e : rc_state();
 }
@@ -1081,6 +1082,10 @@ void Terminator::check_deadlines() {
     // --- the reports the rules need, whatever else still comes
     if (rc_state() == Refuse::STALE_DATA || ekf_state() == Refuse::STALE_DATA) {
         stop_driving(Drive::IDLE, Ev::DATA_STALE, true);
+        return;
+    }
+    if (!datable()) {
+        stop_driving(Drive::IDLE, Ev::DATA_STALE, true, 0, "no ATTITUDE to date the setpoints with");
         return;
     }
     // --- the command (rule 1)
