@@ -9,6 +9,7 @@
 
 #include "GenServer.hh"
 #include "ParamsConfig.hh"
+#include "TimerService.hh"
 #include "impl/mav_hub.hh"
 #include "lib/MavCtrl.hh"
 
@@ -48,9 +49,28 @@ void MavLink::do_loop() {
         }
         if (emitter) ::theia::runtime::post_info(*emitter, "rx");
     }
+    // stop() has called do_stop by now, or is about to: the last HOLD leaves before the channel closes
+    for (;;) {
+        { std::lock_guard<std::mutex> one(hub.term_mu); if (!hub.term) break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
     hub.link.transport.close();
 }
 
-void MavLink::do_stop() {}
+// The process ends. MavCtrl has no hook of its own for that (the generated terminate() is empty), and it has
+// ended, or takes its last messages now: the lock and term = nullptr keep it out from here on. Whoever drives is
+// stopped while the channel is still open; then the tick that is still scheduled goes, since MavCtrl goes next.
+void MavLink::do_stop() {
+    auto& hub = MavHub::instance();
+    MavCtrl* emitter = nullptr;
+    {
+        std::lock_guard<std::mutex> one(hub.term_mu);
+        if (hub.term) hub.link.shutdown(*hub.term, steady_ms, 100);
+        hub.term = nullptr;
+        std::lock_guard<std::mutex> l(hub.mu);
+        emitter = hub.emitter; hub.emitter = nullptr;
+    }
+    if (emitter && ::theia::runtime::process_timers_if_set()) ::theia::runtime::process_timers().cancel_all(*emitter);
+}
 
 }  // namespace ara::vehicle

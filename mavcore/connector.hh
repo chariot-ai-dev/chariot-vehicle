@@ -26,6 +26,10 @@ public:
     // the received bytes in order, each with its own time, then (tick) the timers and the unsent frames.
     void service(Terminator& t, uint64_t now_ms, bool tick);
 
+    // Control thread, at the end of the process: driving stops (HOLD, zero), and the frames that wait get
+    // `limit_ms` to leave. The terminator is not to be used after it.
+    void shutdown(Terminator& t, uint64_t (*clock)(), uint32_t limit_ms);
+
     uint64_t rx_overflow() const { return overflow_.load(); }     // bytes dropped: nobody called service()
 
 private:

@@ -1,6 +1,6 @@
 # test
 
-`check.hh` is the unit tests' harness. The unit tests stand beside their code (`mavproto/`, `mavcore/`, `cli/`) and run with
+`check.hh` is the unit tests' harness. The unit tests stand beside their code (`mavproto/`, `mavcore/`, `src/impl/`, `cli/`) and run with
 `bazel test @chariot_vehicle//...` in the chariot master. Board and HIL fixtures live in chariot-firmware.
 
 The suites below need ArduRover's simulator (SITL) and are not `bazel test` targets. `ARDUPILOT` is a checkout of the

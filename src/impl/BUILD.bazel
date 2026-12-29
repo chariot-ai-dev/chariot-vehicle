@@ -4,7 +4,7 @@
 # first emit (you may want to add per-FC test_*.cc files; gen-fc
 # won't reach in and squash that).
 
-load("@rules_cc//cc:defs.bzl", "cc_library")
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -33,6 +33,7 @@ cc_library(
         "MavCtrl_handlers.cc",
         "MavLink_handlers.cc",
         "mav_hub.hh",
+        "mav_map.hh",
     ],
     copts = [
         "-std=c++17",
@@ -44,4 +45,12 @@ cc_library(
         "//src/lib:vehicle_lib",
         "//mavcore",
     ],
+)
+
+cc_test(
+    name = "node_test",
+    srcs = ["mav_hub.hh", "mav_map.hh", "node_test.cc", "//:test/check.hh"],
+    copts = ["-std=c++17", "-Wall", "-Wextra"],
+    linkopts = ["-lutil", "-lpthread"],
+    deps = [":vehicle_impl", "//mavproto"],
 )

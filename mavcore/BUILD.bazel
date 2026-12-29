@@ -5,7 +5,7 @@ package(default_visibility = ["//visibility:public"])
 cc_library(
     name = "mavcore",
     srcs = ["connector.cc", "terminator.cc", "transport.cc"],
-    hdrs = ["connector.hh", "outbox.hh", "terminator.hh", "transport.hh"],
+    hdrs = ["connector.hh", "outbox.hh", "params.hh", "terminator.hh", "transport.hh"],
     copts = ["-std=c++17", "-Wall", "-Wextra"],
     deps = ["//mavproto"],
 )
@@ -26,7 +26,15 @@ cc_test(
 
 cc_test(
     name = "stop_test",
-    srcs = ["stop_test.cc", "//:test/check.hh"],
+    srcs = ["stop_test.cc", "bench.hh", "//:test/check.hh"],
+    copts = ["-std=c++17", "-Wall", "-Wextra"],
+    linkopts = ["-lutil"],
+    deps = [":mavcore"],
+)
+
+cc_test(
+    name = "input_test",
+    srcs = ["input_test.cc", "bench.hh", "//:test/check.hh"],
     copts = ["-std=c++17", "-Wall", "-Wextra"],
     linkopts = ["-lutil"],
     deps = [":mavcore"],

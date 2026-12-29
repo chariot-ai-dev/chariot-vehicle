@@ -52,7 +52,7 @@ FEEDS = {                                            # name -> (art package, wir
 CMD_WIRE = "system_mavlink_MavDriveCmd"
 REQ_WIRE = "system_mavlink_MavRequestCast"              # req_in: the requests as a feed, answered by a REPLY event
 REFUSE = {0: "OK", 1: "LINK", 2: "MODE", 3: "NOT_ARMED", 4: "EKF", 5: "FAILSAFE", 6: "CMD_NOT_ZERO",
-          7: "STICKS", 8: "ESTOP", 9: "BUSY", 10: "UNKNOWN_REQUEST", 11: "STALE_DATA"}
+          7: "STICKS", 8: "ESTOP", 9: "BUSY", 10: "UNKNOWN_REQUEST", 11: "STALE_DATA", 12: "CONFIG"}
 EV_REPLY = 21
 
 
@@ -461,7 +461,8 @@ def run(rig: Rig, rep: Report, a, t_sub: float, T0: float) -> int:
         10.0 <= s.battery_v <= 17.0 and -1 <= s.battery_pct <= 100 and s.gps_fix >= 3 and s.gps_sats >= 6 and \
         abs(s.lat - HOME_LAT) < 1e-3 and abs(s.lon - HOME_LON) < 1e-3 and abs(s.roll) < 0.1 and \
         abs(s.pitch) < 0.1 and abs(s.yaw - math.pi / 2) < 0.15 and s.boot_ms > 0 and len(s.rc) == 8 and \
-        len(s.servo) == 4
+        len(s.servo) == 4 and (s.samples & 0x3F) == 0x3F and \
+        max(s.heartbeat_age_ms, s.attitude_age_ms, s.position_age_ms, s.gps_age_ms, s.ekf_age_ms, s.sys_age_ms) < 2500
     rep.add("MavState fields plausible", ok,
             "mode=%d %s armed=%s sys_status=%d ekf_flags=0x%x pos_ok=%s vel_var=%.3f pos_var=%.3f | "
             "battery %.2f V %.2f A %d%% | gps fix=%d sats=%d hdop=%.2f lat=%.6f lon=%.6f alt=%.1f | "
@@ -576,9 +577,12 @@ def run(rig: Rig, rep: Report, a, t_sub: float, T0: float) -> int:
     half = [(tt, h) for (tt, _), h in zip(es, hd) if tt >= t + 2.0]
     w_meas = (half[-1][1] - half[0][1]) / (half[-1][0] - half[0][0])
     yawspeed = rig.last("state").yawspeed
-    rep.add("left turn omega=+0.4: heading grows", dh > 0.8 and abs(w_meas - 0.4) <= 0.12,
-            "heading %+.3f rad in 4 s (%.3f -> %.3f); rate over the last 2 s %.3f rad/s; "
-            "MavState.yawspeed %.3f rad/s (NED: negative = left)" % (dh, hd[0], hd[-1], w_meas, yawspeed))
+    w_ego = mean(m.yaw_rate for tt, m in es if tt >= t + 2.0)
+    rep.add("left turn omega=+0.4: heading grows", dh > 0.8 and abs(w_meas - 0.4) <= 0.12 and
+            abs(w_ego - 0.4) <= 0.12,
+            "heading %+.3f rad in 4 s (%.3f -> %.3f); rate over the last 2 s %.3f rad/s, "
+            "EgoState.yaw_rate %.3f; MavState.yawspeed %.3f rad/s (NED: negative = left)" % (
+                dh, hd[0], hd[-1], w_meas, w_ego, yawspeed))
 
     # ---- 11. clamp ---------------------------------------------------------------------------------
     c0 = rig.last("health").clamped

@@ -3,6 +3,12 @@
 // retry, the timeout). Every subcommand prints JSON lines on stdout and ends with ONE result line
 // {"cmd": ..., "ok": true|false, ..., "cpu_ms": .., "cpu_pct": ..} (the CLI's own CPU over its run).
 //
+// Three builds of this source, each with what the one before has (MAVCLI_LEVEL; cli/BUILD.bazel):
+//   0  mavcli          READS ONLY: wait-heartbeat, param-get, monitor, session (param-get, status). The one for an image
+//   1  mavcli_service  + mode, arm, disarm, param-set, estop, interval, monitor --request
+//   2  mavcli_bench    + rc-override, session rc, and --force for arm and disarm
+// The code of a higher level is not in the binary; its commands are refused before the link is opened.
+//
 //   mavcli SUBCOMMAND [args] [--endpoint serial:/dev/ttyRPMSG0] [--sysid 255] [--compid 190] [--target SYS]
 //                             [--timeout S] [--quiet]
 //   wait-heartbeat                       the autopilot's heartbeat: sysid, type, mode, armed, status
@@ -10,12 +16,12 @@
 //   param-set NAME VALUE                 set (in the parameter's own type), confirmed by the echo
 //   mode NAME|NUMBER                     ArduRover modes (MANUAL, HOLD, GUIDED, AUTO, ...): ACK + heartbeat
 //   arm [--force] / disarm [--force]     ACK + heartbeat; a refusal with its reason (STATUSTEXT / ACK)
-//   rc-override CH=VAL,... --for S [--rate HZ] [--msgs A,B --max-rate HZ]   BENCH BUILD ONLY (MAVCLI_BENCH_RC_OVERRIDE,
+//   rc-override CH=VAL,... --for S [--rate HZ] [--msgs A,B --max-rate HZ]   BENCH BUILD ONLY (MAVCLI_LEVEL 2,
 //                                        target //cli:mavcli_bench): stream RC_CHANNELS_OVERRIDE, which imitates
 //                                        the passenger's own input, then release the channels; checked against
 //                                        RC_CHANNELS when the autopilot streams it; --msgs: those messages printed
 //                                        DURING the stream (one link: the RPMsg tty cannot be shared by two processes)
-//   estop                                force-disarm + HOLD, repeated until a heartbeat shows both
+//   estop                                force-disarm + HOLD, repeated until a later heartbeat shows both
 //   session [--msgs A,B,..] [--max-rate HZ]   ONE process, one link, for scripts: commands as JSON lines on stdin,
 //                                        results (with the command's "id") and messages as JSON lines on stdout:
 //     {"id":1,"cmd":"param-get","name":"CRUISE_SPEED"}      {"id":2,"cmd":"param-set","name":..,"value":1.5}
@@ -30,7 +36,8 @@
 //   monitor --for S [--msgs A,B,..] [--max-rate HZ] [--request HZ]   one JSON line per message, at most
 //                                        max-rate per message type; --request asks the autopilot for them
 // Endpoints (mavcore Transport): serial:DEV[:baud], tcp:host:port, udp:port, udpout:host:port.
-// sysid 255 = ArduPilot's SYSID_MYGCS default: RC overrides are only taken from that GCS id.
+// sysid 255 = ArduPilot's GCS id (MAV_GCS_SYSID): RC overrides are only taken from it, and its silence can be a GCS
+// failsafe. So the reading build is 254 and refuses 255: nothing depends on whether it runs.
 // Exit code: 0 ok, 1 the command failed / was refused / timed out, 2 usage or the endpoint.
 #include <sys/resource.h>
 #include <time.h>
@@ -59,7 +66,23 @@
 #include "mavcore/transport.hh"
 #include "mavproto/mav_frame.hh"
 
+#ifndef MAVCLI_LEVEL
+#define MAVCLI_LEVEL 0
+#endif
+
 namespace {
+
+constexpr int kLevel = MAVCLI_LEVEL;
+const std::map<std::string, int> kNeeds = {   // the level of every command; what is not here is unknown
+    {"wait-heartbeat", 0}, {"param-get", 0}, {"monitor", 0}, {"session", 0}, {"status", 0}, {"quit", 0},
+    {"param-set", 1}, {"mode", 1}, {"arm", 1}, {"disarm", 1}, {"estop", 1}, {"interval", 1}, {"rc-override", 2}, {"rc", 2}};
+const char* const kBuild[] = {"mavcli", "mavcli_service", "mavcli_bench"};
+// empty: this build may do it
+std::string refused(const std::string& cmd, bool force, bool request) {
+    const auto it = kNeeds.find(cmd);
+    const int need = std::max({it == kNeeds.end() ? 0 : it->second, force ? 2 : 0, request ? 1 : 0});
+    return need <= kLevel ? std::string() : std::string("not in this build: needs ") + kBuild[need];
+}
 
 // ---- time, CPU, JSON ------------------------------------------------------------------------------------------
 double now_s() { timespec t{}; clock_gettime(CLOCK_MONOTONIC, &t); return double(t.tv_sec) + t.tv_nsec * 1e-9; }
@@ -78,7 +101,9 @@ std::string num(double v) { if (!std::isfinite(v)) return "null"; char b[32]; st
 
 // ---- names of the messages mavproto knows (the parser drops the others) ----
 std::string msg_name(uint32_t id) { const mav::MsgInfo* m = mav::lookup(id); return m ? m->name : "MSG_" + std::to_string(id); }
+#if MAVCLI_LEVEL >= 1
 uint32_t msg_id(const std::string& n) { for (const auto& m : mav::kMsgs) if (n == m.name) return m.id; return UINT32_MAX; }
+#endif
 
 // ---- ArduRover ------------------------------------------------------------------------------------------------
 const std::map<std::string, int> kModes = {{"MANUAL", 0}, {"ACRO", 1}, {"STEERING", 3}, {"HOLD", 4}, {"LOITER", 5},
@@ -165,7 +190,7 @@ struct Opts {
     double timeout = 5, for_s = 0, rate = 20, max_rate = 2, request = 0;
     bool force = false, quiet = false, msgs_given = false;
     std::string msgs = "RC_CHANNELS,SERVO_OUTPUT_RAW,STATUSTEXT,HEARTBEAT,SYS_STATUS,ATTITUDE";
-    int sysid = 255, compid = 190, target = -1;
+    int sysid = kLevel == 0 ? 254 : 255, compid = 190, target = -1;
 };
 
 double t_start = 0, cpu_start = 0;
@@ -191,6 +216,7 @@ std::string hb_fields(const Link& L) {
            ", \"autopilot\": " + std::to_string(L.hb->autopilot);
 }
 
+#if MAVCLI_LEVEL >= 1
 // COMMAND_LONG with retries every second until its COMMAND_ACK; -1 = no ACK
 int command(Link& L, uint16_t cmd, float p1, float p2, double deadline, float p3 = 0) {
     mav::CommandLong m; m.target_system = uint8_t(L.target); m.target_component = L.tcomp; m.command = cmd;
@@ -206,6 +232,7 @@ int command(Link& L, uint16_t cmd, float p1, float p2, double deadline, float p3
     return result;
 }
 
+#endif
 std::string param_id(const std::string& n) { return n.substr(0, 16); }
 
 // PARAM_VALUE for NAME (PARAM_REQUEST_READ every second)
@@ -230,12 +257,14 @@ std::string pv_fields(const mav::ParamValue& v) {
            std::to_string(v.param_type) + ", \"index\": " + std::to_string(v.param_index) + ", \"count\": " + std::to_string(v.param_count);
 }
 
+#if MAVCLI_LEVEL >= 1
 std::string texts(const Link& L) {
     std::string s = "[";
     for (size_t i = 0; i < L.statustexts.size(); ++i) s += (i ? ", " : "") + jstr(L.statustexts[i]);
     return s + "]";
 }
 
+#endif
 // ---- monitor: a JSON line per message ------------------------------------------------------------------------
 std::string msg_json(const mav::Frame& f) {
     std::string j = "{\"msg\": ";
@@ -244,8 +273,9 @@ std::string msg_json(const mav::Frame& f) {
         std::snprintf(b, sizeof b, "\"HEARTBEAT\", \"type\": %u, \"autopilot\": %u, \"mode\": %s, \"armed\": %s, \"system_status\": %u",
                       m.type, m.autopilot, jstr(mode_name(m.custom_mode)).c_str(), (m.base_mode & kArmedFlag) ? "true" : "false", m.system_status); }
     else if (f.msgid == mav::SysStatus::ID) { mav::SysStatus m; mav::decode(f, m);
-        std::snprintf(b, sizeof b, "\"SYS_STATUS\", \"load_pct\": %.1f, \"voltage_v\": %.3f, \"current_a\": %.2f, \"battery_pct\": %d, \"health\": %u, "
-                      "\"drop_rate_comm\": %u, \"errors_comm\": %u", m.load / 10.0, m.voltage_battery / 1000.0, m.current_battery / 100.0,
+        std::snprintf(b, sizeof b, "\"SYS_STATUS\", \"load_pct\": %.1f, \"voltage_v\": %s, \"current_a\": %s, \"battery_pct\": %d, \"health\": %u, "
+                      "\"drop_rate_comm\": %u, \"errors_comm\": %u", m.load / 10.0, num(m.voltage_battery == 0xFFFF ? NAN : m.voltage_battery / 1000.0).c_str(),
+                      num(m.current_battery == -1 ? NAN : m.current_battery / 100.0).c_str(),
                       m.battery_remaining, m.onboard_control_sensors_health, m.drop_rate_comm, m.errors_comm); }
     else if (f.msgid == mav::Attitude::ID) { mav::Attitude m; mav::decode(f, m);
         std::snprintf(b, sizeof b, "\"ATTITUDE\", \"roll_deg\": %.2f, \"pitch_deg\": %.2f, \"yaw_deg\": %.2f, \"rollspeed\": %.3f, \"pitchspeed\": %.3f, \"yawspeed\": %.3f",
@@ -298,10 +328,6 @@ struct Printer {
     }
 };
 
-#ifndef MAVCLI_BENCH_RC_OVERRIDE
-const char* const kNoOverride = "no RC override in this build (bench tool: //cli:mavcli_bench)";
-#endif
-
 // ---- session: commands on stdin, results + messages on stdout, one link ------------------------------------------
 int session(const Opts& o, Link& L) {
     using json = nlohmann::json;
@@ -315,7 +341,7 @@ int session(const Opts& o, Link& L) {
     std::optional<Op> op;
     // the RC stream (bench build only: nothing else sets rc_on)
     bool rc_on = false; double rc_next = 0; uint64_t rc_sent = 0;
-#ifdef MAVCLI_BENCH_RC_OVERRIDE
+#if MAVCLI_LEVEL >= 2
     uint16_t ch[19] = {}; bool set[19] = {}; double rc_period = 0.05;
     auto rc_frame = [&](bool release) {
         mav::RcChannelsOverride m; m.target_system = uint8_t(L.target); m.target_component = L.tcomp;
@@ -340,8 +366,9 @@ int session(const Opts& o, Link& L) {
         const std::string cmd = c.value("cmd", "");
         if (cmd == "quit") { quit = true; result(c, true, json::object()); return true; }
         if (cmd == "status") { result(c, bool(L.hb), hbj()); return true; }
-#ifndef MAVCLI_BENCH_RC_OVERRIDE
-        if (cmd == "rc") { result(c, false, {{"error", kNoOverride}}); return true; }
+        const std::string no = refused(cmd, c.value("force", false), false);
+        if (!no.empty()) { result(c, false, {{"error", no}}); return true; }
+#if MAVCLI_LEVEL < 2
         return false;
 #else
         if (cmd != "rc") return false;
@@ -364,9 +391,11 @@ int session(const Opts& o, Link& L) {
         return true;
 #endif
     };
+#if MAVCLI_LEVEL >= 1
     auto send_cmd = [&](uint16_t cmd, float p1, float p2) {
         mav::CommandLong m; m.target_system = uint8_t(L.target); m.target_component = L.tcomp; m.command = cmd; m.param1 = p1; m.param2 = p2; L.send(m);
     };
+#endif
     auto param_req = [&](const std::string& name) {
         mav::ParamRequestRead r; r.target_system = uint8_t(L.target); r.target_component = L.tcomp; r.param_index = -1;
         std::memcpy(r.param_id.data(), param_id(name).c_str(), param_id(name).size()); L.send(r);
@@ -374,20 +403,26 @@ int session(const Opts& o, Link& L) {
     auto start = [&](json c) {
         Op n; n.c = c; n.cmd = c.value("cmd", ""); n.deadline = now_s() + c.value("timeout", o.timeout); n.texts0 = L.statustexts.size();
         static const std::set<std::string> known = {"param-get", "param-set", "mode", "arm", "disarm", "estop", "interval"};
+#if MAVCLI_LEVEL >= 1
         if (n.cmd == "interval" && (msg_id(c.value("msg", "")) == UINT32_MAX || !(c.value("hz", 0.0) > 0))) {
             result(c, false, {{"error", "interval needs a known msg and hz > 0"}}); return;
         }
+#endif
         if (!known.count(n.cmd)) { result(c, false, {{"error", "unknown command " + n.cmd}}); return; }
+#if MAVCLI_LEVEL >= 1
         if (n.cmd == "mode") {
             std::string m = c.value("mode", ""); for (auto& ch_ : m) ch_ = char(std::toupper(static_cast<unsigned char>(ch_)));
             n.mode = kModes.count(m) ? kModes.at(m) : (!m.empty() && std::isdigit(static_cast<unsigned char>(m[0])) ? std::atoi(m.c_str()) : -1);
             if (n.mode < 0) { result(c, false, {{"error", "unknown mode " + c.value("mode", "")}}); return; }
         }
+#endif
         if ((n.cmd == "param-get" || n.cmd == "param-set") && c.value("name", "").empty()) { result(c, false, {{"error", "no name"}}); return; }
+#if MAVCLI_LEVEL >= 1
         if (n.cmd == "param-set") {
             if (!c.contains("value") || !c["value"].is_number()) { result(c, false, {{"error", "no numeric value"}}); return; }
             n.want = c["value"].get<float>();
         }
+#endif
         op = n;
     };
     // a frame for the running command
@@ -416,7 +451,9 @@ int session(const Opts& o, Link& L) {
         Op& p = *op;
         if (p.cmd == "param-get" || (p.cmd == "param-set" && p.phase == 0)) {
             if (t >= p.next_tx) { param_req(p.c.value("name", "")); p.next_tx = t + 1.0; }
-        } else if (p.cmd == "param-set") {
+        }
+#if MAVCLI_LEVEL >= 1
+        else if (p.cmd == "param-set") {
             if (t >= p.next_tx) {
                 mav::ParamSet m; m.target_system = uint8_t(L.target); m.target_component = L.tcomp; m.param_value = p.want; m.param_type = p.pv->param_type;
                 const std::string n = param_id(p.c.value("name", "")); std::memcpy(m.param_id.data(), n.c_str(), n.size()); L.send(m); p.next_tx = t + 1.0;
@@ -441,9 +478,11 @@ int session(const Opts& o, Link& L) {
             if (p.phase == 0 && t >= p.next_tx) { send_cmd(kCmdMsgInterval, float(msg_id(p.c.value("msg", ""))), float(1e6 / p.c.value("hz", 1.0))); p.next_tx = t + 1.0; }
             if (p.phase > 0) { result(p.c, p.ack == 0, {{"ack", mav_result(p.ack)}}); op.reset(); return; }
         } else if (p.cmd == "estop") {
+            if (p.phase == 0) { p.phase = 1; p.wait_until = t; }           // the first round: an earlier heartbeat proves nothing
             if (t >= p.next_tx) { send_cmd(kCmdArm, 0.0f, kForce); send_cmd(kCmdSetMode, 1.0f, float(kModes.at("HOLD"))); p.next_tx = t + 0.5; }
-            if (L.hb && !L.armed() && L.hb->custom_mode == uint32_t(kModes.at("HOLD"))) { json r = hbj(); result(p.c, true, r); op.reset(); return; }
+            if (L.hb_time > p.wait_until && !L.armed() && L.hb->custom_mode == uint32_t(kModes.at("HOLD"))) { json r = hbj(); result(p.c, true, r); op.reset(); return; }
         }
+#endif
         if (op && p.cmd == "mode" && p.phase == 2) { json r = {{"ack", mav_result(p.ack)}, {"statustext", texts_since(p.texts0)}}; r.update(hbj()); result(p.c, false, r); op.reset(); return; }
         if (op && t >= p.deadline) {
             json r = {{"error", "timeout"}, {"ack", p.ack < 0 ? json(nullptr) : json(mav_result(p.ack))}, {"statustext", texts_since(p.texts0)}};
@@ -455,7 +494,7 @@ int session(const Opts& o, Link& L) {
     while (!quit) {
         const double t = now_s();
         L.own_heartbeat(t);
-#ifdef MAVCLI_BENCH_RC_OVERRIDE
+#if MAVCLI_LEVEL >= 2
         if (rc_on && t >= rc_next) { L.send(rc_frame(false)); ++rc_sent; rc_next += rc_period; if (rc_next < t) rc_next = t + rc_period; }
 #endif
         op_tick(t);
@@ -499,13 +538,18 @@ int session(const Opts& o, Link& L) {
 
 void usage() {
     std::fprintf(stderr,
-        "mavcli SUBCOMMAND [args] [--endpoint serial:/dev/ttyRPMSG0] [--sysid 255] [--compid 190] [--target SYS] [--timeout S]\n"
-        "  wait-heartbeat | param-get NAME | param-set NAME VALUE | mode NAME | arm [--force] | disarm [--force] | estop\n"
-#ifdef MAVCLI_BENCH_RC_OVERRIDE
+        "mavcli SUBCOMMAND [args] [--endpoint serial:/dev/ttyRPMSG0] [--sysid %d] [--compid 190] [--target SYS] [--timeout S]\n"
+        "  wait-heartbeat | param-get NAME\n"
+#if MAVCLI_LEVEL >= 1
+        "  param-set NAME VALUE | mode NAME | arm | disarm | estop\n"
+#endif
+#if MAVCLI_LEVEL >= 2
+        "  arm --force | disarm --force\n"
         "  rc-override CH=VAL,... --for S [--rate HZ]   (bench build)\n"
 #endif
-        "  monitor --for S [--msgs A,B] [--max-rate HZ] [--request HZ]\n"
-        "  session [--msgs A,B] [--max-rate HZ]   (JSON commands on stdin; see the source header / cli/README.md)\n");
+        "  monitor --for S [--msgs A,B] [--max-rate HZ]%s\n"
+        "  session [--msgs A,B] [--max-rate HZ]   (JSON commands on stdin; see the source header / cli/README.md)\n",
+        Opts{}.sysid, kLevel >= 1 ? " [--request HZ]" : "");
 }
 
 }  // namespace
@@ -535,12 +579,9 @@ int main(int argc, char** argv) {
         else o.pos.push_back(a);
     }
     if (o.cmd.empty() || o.sysid < 1 || o.sysid > 255) { usage(); return 2; }
-#ifndef MAVCLI_BENCH_RC_OVERRIDE
-    if (o.cmd == "rc-override") {                        // refused before the link is opened
-        std::printf("{\"cmd\": \"rc-override\", \"ok\": false, \"error\": %s}\n", jstr(kNoOverride).c_str());
-        return 2;
-    }
-#endif
+    const std::string no = refused(o.cmd, o.force, o.request > 0);          // before the link is opened
+    if (!no.empty()) { std::printf("{\"cmd\": %s, \"ok\": false, \"error\": %s}\n", jstr(o.cmd).c_str(), jstr(no).c_str()); return 2; }
+    if (kLevel == 0 && o.sysid == 255) { std::fprintf(stderr, "--sysid 255 is the ground station's: not in this build\n"); return 2; }
     Link L; L.sysid = uint8_t(o.sysid); L.compid = uint8_t(o.compid); L.target = o.target;
     std::string err;
     if (!L.tr.open(o.endpoint, &err)) { std::printf("{\"cmd\": %s, \"ok\": false, \"error\": %s}\n", jstr(o.cmd).c_str(), jstr("endpoint: " + err).c_str()); return 2; }
@@ -555,6 +596,7 @@ int main(int argc, char** argv) {
         const auto v = param_read(L, o.pos[0], deadline);
         return v ? finish(o, L, true, pv_fields(*v)) : finish(o, L, false, "\"name\": " + jstr(o.pos[0]) + ", \"error\": \"no PARAM_VALUE (unknown name?)\"");
     }
+#if MAVCLI_LEVEL >= 1
     if (o.cmd == "param-set") {
         if (o.pos.size() != 2) { usage(); return 2; }
         const auto old = param_read(L, o.pos[0], deadline);
@@ -605,21 +647,23 @@ int main(int argc, char** argv) {
     if (o.cmd == "estop") {
         // as the connector's e-stop: force-disarm + HOLD together, every 0.5 s, until a heartbeat shows both
         L.statustexts.clear();
-        double next = 0; int sent = 0;
-        const auto done = [&] { return L.hb && !L.armed() && L.hb->custom_mode == uint32_t(kModes.at("HOLD")); };
+        double next = 0, first = 0; int sent = 0;                     // an earlier heartbeat proves nothing
+        const auto done = [&] { return sent > 0 && L.hb_time > first && !L.armed() && L.hb->custom_mode == uint32_t(kModes.at("HOLD")); };
         while (!done() && now_s() < deadline) {
             if (now_s() >= next) {
                 for (const auto& [c, p1, p2] : {std::tuple<uint16_t, float, float>{kCmdArm, 0.0f, kForce}, {kCmdSetMode, 1.0f, float(kModes.at("HOLD"))}}) {
                     mav::CommandLong m; m.target_system = uint8_t(L.target); m.target_component = L.tcomp; m.command = c; m.param1 = p1; m.param2 = p2;
                     L.send(m);
                 }
-                ++sent; next = now_s() + 0.5;
+                if (sent++ == 0) first = now_s();
+                next = now_s() + 0.5;
             }
             L.pump(std::min(deadline, next), [](const mav::Frame&) {});
         }
         return finish(o, L, done(), "\"rounds\": " + std::to_string(sent) + ", " + hb_fields(L) + ", \"statustext\": " + texts(L));
     }
-#ifdef MAVCLI_BENCH_RC_OVERRIDE
+#endif
+#if MAVCLI_LEVEL >= 2
     if (o.cmd == "rc-override") {
         if (o.pos.size() != 1 || o.for_s <= 0 || o.rate <= 0 || o.rate > 100) { usage(); return 2; }
         // CH=VAL pairs, channels 1..18
@@ -677,11 +721,13 @@ int main(int argc, char** argv) {
     if (o.cmd == "monitor") {
         if (o.for_s <= 0) { usage(); return 2; }
         Printer show(o.msgs, o.max_rate, o.quiet);
+#if MAVCLI_LEVEL >= 1
         if (o.request > 0)
             for (const auto& n : show.want) {
                 const uint32_t id = msg_id(n);
                 if (id != UINT32_MAX && n != "STATUSTEXT") command(L, kCmdMsgInterval, float(id), float(1e6 / o.request), std::min(deadline + o.timeout, now_s() + 2));
             }
+#endif
         const double t_end = now_s() + o.for_s;
         bool closed = false;
         while (now_s() < t_end && !closed) closed = !L.pump(t_end, [&](const mav::Frame& f) { show(f); });

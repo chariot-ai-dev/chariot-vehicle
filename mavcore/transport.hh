@@ -47,7 +47,7 @@ public:
     uint64_t connection() const { return conn_.load(); }      // the open connection's number (> 0), 0: closed
     // Outbox, on connection `conn` only.
     bool send(uint64_t conn, Out kind, uint64_t key, const uint8_t* buf, size_t n, uint64_t now_ms, uint64_t expires_ms);
-    bool pending(uint64_t key);
+    bool pending(uint64_t key);                      // or the channel closed before it had left
     void cancel(uint64_t key);
     void cancel_motion();
     void cancel_all();
@@ -69,7 +69,7 @@ public:
     void set_io_for_test(IoFn rd, IoFn wr) { rd_ = std::move(rd); wr_ = std::move(wr); }
 
 private:
-    struct Item { Out kind; uint64_t key; std::vector<uint8_t> f; uint64_t expires; };
+    struct Item { Out kind; uint64_t key; std::vector<uint8_t> f; uint64_t expires; uint64_t id = 0; };
     bool opened(int fd);
     void close_locked();
     bool send_locked(Out kind, uint64_t key, const uint8_t* buf, size_t n, uint64_t expires);
@@ -79,6 +79,7 @@ private:
     long sys_read(int fd, uint8_t* b, size_t n);
     long sys_write(int fd, const uint8_t* b, size_t n);
     std::deque<Item> q_[3];                  // unsent frames by Out; MOTION holds one at most
+    std::vector<uint64_t> lost_;             // the keys of what had not left when the channel closed, until cancel_all()
     size_t q_bytes_ = 0;                     // of STOP and CONTROL
     Item cur_{}; size_t off_ = 0;            // off_ > 0: cur_ has begun to leave, and must end first
     uint64_t now_ = 0;                       // the latest time a caller gave
@@ -86,6 +87,7 @@ private:
     std::atomic<uint64_t> withdrawn_{0};
     bool have_tio_ = false; termios tio_saved_{};
     std::atomic<uint64_t> refused_{0};
+    uint64_t ids_ = 0, refused_id_ = 0;      // the last frame taken, the last one refused
     std::atomic<size_t> max_write_{0};
     TraceFn trace_;
     IoFn rd_, wr_;

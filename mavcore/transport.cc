@@ -126,6 +126,8 @@ void Transport::close() {
 }
 
 void Transport::close_locked() {
+    if (off_ > 0) lost_.push_back(cur_.key);
+    for (const auto& q : q_) for (const auto& i : q) lost_.push_back(i.key);
     for (auto& q : q_) q.clear();
     q_bytes_ = 0; off_ = 0; conn_ = 0;
     const int fd = fd_.exchange(-1);
@@ -197,14 +199,17 @@ bool Transport::send_locked(Out kind, uint64_t key, const uint8_t* buf, size_t n
     if (fd < 0) return false;
     if (udp_) {
         if (!have_peer_) return false;
-        return ::sendto(fd, buf, n, MSG_NOSIGNAL, reinterpret_cast<sockaddr*>(&peer_), sizeof(peer_)) ==
-               static_cast<ssize_t>(n);
+        const bool ok = ::sendto(fd, buf, n, MSG_NOSIGNAL, reinterpret_cast<sockaddr*>(&peer_), sizeof(peer_)) ==
+                        static_cast<ssize_t>(n);
+        refused_ += !ok;
+        return ok;
     }
     bool taken = true;
+    const uint64_t id = ++ids_;
     if (kind == Out::MOTION) {
         auto& q = q_[size_t(kind)];
         withdrawn_ += q.size(); q.clear();
-        q.push_back({kind, key, {buf, buf + n}, expires});
+        q.push_back({kind, key, {buf, buf + n}, expires, id});
     } else {
         if (key) erase_key(key);
         auto& ctl = q_[size_t(Out::CONTROL)];
@@ -212,10 +217,10 @@ bool Transport::send_locked(Out kind, uint64_t key, const uint8_t* buf, size_t n
             q_bytes_ -= ctl.back().f.size(); ctl.pop_back(); ++drops_;
         }
         if (q_bytes_ + n > kTxQueueLimit) { ++drops_; taken = false; }
-        else { q_[size_t(kind)].push_back({kind, key, {buf, buf + n}, expires}); q_bytes_ += n; }
+        else { q_[size_t(kind)].push_back({kind, key, {buf, buf + n}, expires, id}); q_bytes_ += n; }
     }
     flush_locked();
-    return taken && fd_.load() >= 0;
+    return taken && fd_.load() >= 0 && refused_id_ != id;
 }
 
 void Transport::erase_key(uint64_t key) {
@@ -241,7 +246,7 @@ bool Transport::pending(uint64_t key) {
     std::lock_guard<std::mutex> l(wmu_);
     if (off_ > 0 && cur_.key == key) return true;
     for (const auto& q : q_) for (const auto& i : q) if (i.key == key) return true;
-    return false;
+    return std::find(lost_.begin(), lost_.end(), key) != lost_.end();
 }
 
 void Transport::cancel(uint64_t key) {
@@ -261,7 +266,7 @@ void Transport::cancel_all() {
     std::lock_guard<std::mutex> l(wmu_);
     spoil();
     for (auto& q : q_) { withdrawn_ += q.size(); q.clear(); }
-    q_bytes_ = 0;
+    q_bytes_ = 0; lost_.clear();
 }
 
 void Transport::flush(uint64_t now) {
@@ -301,7 +306,7 @@ void Transport::flush_locked() {
         } else if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS || errno == ENOMEM)) {
             return;                                        // no room now: the next flush (10 ms) tries again
         } else if (k < 0 && (errno == EMSGSIZE || errno == EINVAL || errno == E2BIG) && q) {
-            ++refused_;                                    // the channel refuses this frame: drop it, keep the link
+            ++refused_; refused_id_ = q->front().id;                                    // the channel refuses this frame: drop it, keep the link
             if (q->front().kind != Out::MOTION) q_bytes_ -= f.size();
             q->pop_front();
         } else if (k == 0) {

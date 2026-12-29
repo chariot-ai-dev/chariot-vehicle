@@ -26,6 +26,8 @@ node atomic MavCtrl {
         sender   health_out provides MavHealthFeed
         sender   event_out  provides MavEventFeed
     }
+    // A value that is no number or out of range is not corrected: the connector then shows and stops the
+    // vehicle, but refuses to arm and to engage (MAV_REFUSE_CONFIG, MavHealth.config_error).
     params {
         endpoint       : string = "serial:/dev/ttyRPMSG0"   // SITL: tcp:127.0.0.1:5760
         sysid          : uint32 = 1       // our identity: the vehicle's system id ...
@@ -36,7 +38,8 @@ node atomic MavCtrl {
         decel_max      : float  = 2.5     // m/s^2
         alpha_max      : float  = 3.0     // rad/s^2
         wheelbase      : float  = 0.6     // m, the virtual wheelbase of the AckermannCmd conversion
-        cmd_fresh_ms   : uint32 = 300     // rule 1: no command for this long ends driving
+        steer_max      : float  = 1.2     // rad: an AckermannCmd beyond it is refused (below pi / 2)
+        cmd_fresh_ms   : uint32 = 300     // rule 1: no command for this long ends driving (300 at most)
         first_cmd_ms   : uint32 = 1000    // rule 1: engaged, but no command at all
         stale_ms       : uint32 = 1500    // rule 2
         down_ms        : uint32 = 5000

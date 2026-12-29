@@ -11,44 +11,62 @@ DEPS = [
     "@pero_theia//third_party:nlohmann_json",
 ]
 
-# The command line that may go into a vehicle image. It cannot send an RC override.
+# One source, three builds (MAVCLI_LEVEL, mavcli.cc). What a build may not do is not in its binary.
+
+# READS ONLY: heartbeat, parameters, monitor. The one that may go into a vehicle image.
 cc_binary(
     name = "mavcli",
     srcs = ["mavcli.cc"],
     copts = COPTS,
     linkopts = ["-static"],
+    local_defines = ["MAVCLI_LEVEL=0"],
     visibility = ["//visibility:public"],
     deps = DEPS,
 )
 
-# BENCH AND SIMULATOR ONLY: with `rc-override` and the session command `rc`, which imitate the passenger's own
-# input (RC_CHANNELS_OVERRIDE). testonly and private, so that no image or other product target can depend on it.
+# SERVICE: also mode, arm, disarm, param-set and estop, which go past the connector's rules. testonly and private,
+# so that no image or other product target can depend on it.
+cc_binary(
+    name = "mavcli_service",
+    testonly = True,
+    srcs = ["mavcli.cc"],
+    copts = COPTS,
+    linkopts = ["-static"],
+    local_defines = ["MAVCLI_LEVEL=1"],
+    visibility = ["//visibility:private"],
+    deps = DEPS,
+)
+
+# BENCH AND SIMULATOR ONLY: also the forced arm and disarm, and `rc-override` with the session command `rc`, which
+# imitate the passenger's own input (RC_CHANNELS_OVERRIDE). testonly and private, too.
 cc_binary(
     name = "mavcli_bench",
     testonly = True,
     srcs = ["mavcli.cc"],
     copts = COPTS,
     linkopts = ["-static"],
-    local_defines = ["MAVCLI_BENCH_RC_OVERRIDE"],
+    local_defines = ["MAVCLI_LEVEL=2"],
     visibility = ["//visibility:private"],
     deps = DEPS,
 )
 
-# Both binaries against a scripted autopilot on a TCP port of this host: mavcli sends no override, mavcli_bench does.
+# The three binaries against a scripted autopilot on a TCP port of this host: what each one sends.
 cc_test(
-    name = "rc_override_test",
+    name = "builds_test",
     srcs = [
-        "rc_override_test.cc",
+        "builds_test.cc",
         "//:test/check.hh",
     ],
     args = [
         "$(rootpath :mavcli)",
+        "$(rootpath :mavcli_service)",
         "$(rootpath :mavcli_bench)",
     ],
     copts = COPTS,
     data = [
         ":mavcli",
         ":mavcli_bench",
+        ":mavcli_service",
     ],
     deps = ["//mavproto"],
 )

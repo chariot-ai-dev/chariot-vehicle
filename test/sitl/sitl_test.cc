@@ -78,7 +78,7 @@ struct Rig {
     }
     void drive(float v, float w, uint64_t ms) {
         uint64_t last = 0;
-        run(ms, true, [&] { if (now_ms() - last >= 50) { last = now_ms(); t.set_cmd(v, w, ++seq, last); } });
+        run(ms, true, [&] { if (now_ms() - last >= 50) { last = now_ms(); t.set_cmd(TwistCmd{float(v), float(w), last, ++seq}, last); } });
     }
     int count(Ev k) const { int c = 0; for (auto& e : evs) c += e.kind == k; return c; }
     bool arm(uint64_t timeout_ms) {

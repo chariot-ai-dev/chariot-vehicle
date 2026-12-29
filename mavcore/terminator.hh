@@ -12,6 +12,7 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -35,7 +36,7 @@ const char* to_string(Link);
 const char* to_string(Drive);
 
 enum class Refuse : uint8_t { OK, LINK, MODE, NOT_ARMED, EKF, FAILSAFE, CMD_NOT_ZERO, STICKS, ESTOP, BUSY,
-                              UNKNOWN_REQUEST, STALE_DATA };
+                              UNKNOWN_REQUEST, STALE_DATA, CONFIG };
 const char* to_string(Refuse);
 
 enum class Ev : uint8_t {
@@ -49,17 +50,26 @@ enum class Ev : uint8_t {
     YIELD_STICKS,       // rule 6: operator sticks moved in GUIDED
     ESTOP, RELEASED,
     ACK,                // code = command, value = MAV_RESULT
-    ACK_TIMEOUT,        // code = command. value = 0: unanswered; else the request was withdrawn unsent, Refuse says why
+    ACK_TIMEOUT,        // code = command: sent, unanswered or without effect
     STATUSTEXT,         // value = severity
-    CLAMPED,
-    DATA_STALE,         // a stream the rules need (RC, EKF) stopped while driving: HOLD
+    CLAMPED,            // rule 7: commands began to exceed a limit
+    DATA_STALE,         // a report the rules need (RC, EKF) stopped, or lost its channel, while driving: HOLD
     ENGAGE_FAILED,      // GUIDED refused, unanswered, or not shown in time
+    REPLY,              // the node's
+    WITHDRAWN,          // an accepted request never left. code = command, value = Refuse (why)
+    CONDITION_LOST,     // the EKF lost its position, or a failsafe came, while driving: HOLD. value = Refuse
+    CMD_REFUSED,        // code = CmdRefuse, value = how many since the last event of this kind
 };
 const char* to_string(Ev);
 struct Event { Ev kind; uint32_t code = 0; int32_t value = 0; std::string text; };
 
-// which feed a command came from: each has its own sequence numbers
-enum class CmdSource : uint8_t { DRIVE = 0, ACKERMANN = 1 };
+// Why a command was not taken (the numbers are the contract's MavCmdRefuse).
+enum class CmdRefuse : uint8_t { OK, UNDATED, EXPIRED, FUTURE, ORDER, INVALID, UNSUPPORTED, OTHER_FEED, DISABLED };
+const char* to_string(CmdRefuse);
+
+// The two command feeds. ts_ms is when the publisher made the command, on the clock of `now_ms`.
+struct TwistCmd { float v = 0, omega = 0; uint64_t ts_ms = 0; uint32_t seq = 0; };        // m/s forward, rad/s + left (ENU)
+struct SteerCmd { float v = 0, steer = 0; uint32_t path = 0; uint64_t ts_ms = 0; uint32_t seq = 0; };   // rad, + left; path 0 only
 
 struct Config {
     uint8_t  sysid = 1;              // our identity: the vehicle's system, an onboard computer
@@ -71,7 +81,7 @@ struct Config {
     uint32_t down_ms = 5000;         // : DOWN
     uint32_t setpoint_period_ms = 50;
     uint32_t setpoint_ttl_ms = 100;  // a setpoint that has not left by then is dropped (and never outlives its command)
-    uint32_t cmd_fresh_ms = 300;     // rule 1: a gap in the commands, or between two ticks, of this or more ends the drive
+    uint32_t cmd_fresh_ms = 300;     // rule 1: a newest command, or a gap between two ticks, of this age ends the drive
     uint32_t first_cmd_ms = 1000;    // rule 1: engaged, but no command at all for this long: the same
     uint32_t engage_timeout_ms = 3000;
     uint32_t ack_timeout_ms = 500;
@@ -82,17 +92,28 @@ struct Config {
     float    accel_max = 1.0f;       // m/s^2, slew towards a higher |v|
     float    decel_max = 2.5f;       // m/s^2, slew towards zero
     float    alpha_max = 3.0f;       // rad/s^2
+    float    wheelbase = 0.6f;       // m: omega = v tan(steer) / wheelbase
+    float    steer_max = 1.2f;       // rad: a larger steering angle is not a command
+    bool     accept_ackermann = true;
     bool     arm_needs_position = false;   // arming: the attitude is enough; engaging always needs a position
     uint8_t  rc_steer_ch = 1, rc_thr_ch = 3;   // RCMAP defaults
     uint16_t rc_deadband = 60;       // us around 1500
     // requested stream rates, Hz (0 = not requested). ArduRover's loop is 50 Hz: it refuses 50 Hz streams.
     float hz_attitude = 25, hz_local_pos = 25, hz_global_pos = 10, hz_gps = 5, hz_ekf = 5,
           hz_sys = 2, hz_battery = 1, hz_rc = 10, hz_servo = 10;
+    std::string error;               // set by whoever read the values and could not (params.hh)
 };
+// Empty, or the first value that cannot be used. A terminator with such a config runs on the defaults, shows
+// the vehicle and stops it, but refuses to arm, to engage and every mode except HOLD.
+std::string config_error(const Config&);
 
+constexpr float kUnknown = std::numeric_limits<float>::quiet_NaN();
+
+// What the autopilot reported last. have_*: a report came on this connection; *_ms: our time of it.
 struct VehicleState {
-    // HEARTBEAT
+    // HEARTBEAT. mode and armed stay as last seen when the link is DOWN (have_hb = false)
     uint8_t  vsysid = 0, vcompid = 0;
+    bool     have_hb = false;
     uint32_t mode = INITIALISING;
     bool     armed = false;
     uint8_t  system_status = 0;
@@ -101,28 +122,32 @@ struct VehicleState {
     uint64_t hb_count = 0;
     // ATTITUDE (rad, rad/s; NED, FRD)
     bool  have_att = false; uint32_t att_boot_ms = 0; uint64_t att_ms = 0;
-    float roll = 0, pitch = 0, yaw = 0, rollspeed = 0, pitchspeed = 0, yawspeed = 0;
+    float roll = kUnknown, pitch = kUnknown, yaw = kUnknown, rollspeed = kUnknown, pitchspeed = kUnknown, yawspeed = kUnknown;
     // LOCAL_POSITION_NED (m, m/s; the EKF origin)
     bool  have_pos = false; uint32_t pos_boot_ms = 0; uint64_t pos_ms = 0;
-    float n = 0, e = 0, d = 0, vn = 0, ve = 0, vd = 0;
+    float n = kUnknown, e = kUnknown, d = kUnknown, vn = kUnknown, ve = kUnknown, vd = kUnknown;
     // GLOBAL_POSITION_INT / GPS_RAW_INT
-    int32_t lat = 0, lon = 0, alt_mm = 0;
+    bool have_gpos = false; uint64_t gpos_ms = 0;
+    double lat = kUnknown, lon = kUnknown; float alt = kUnknown;      // deg, m AMSL
+    bool have_gps = false; uint64_t gps_ms = 0;
     uint8_t gps_fix = 0, gps_sats = 0; uint16_t gps_eph = 0xFFFF;
     // EKF_STATUS_REPORT
     bool have_ekf = false; uint64_t ekf_ms = 0; uint16_t ekf_flags = 0;
-    float ekf_vel_var = 0, ekf_pos_var = 0, ekf_compass_var = 0;
-    // SYS_STATUS / BATTERY_STATUS
+    float ekf_vel_var = kUnknown, ekf_pos_var = kUnknown, ekf_compass_var = kUnknown;
+    // SYS_STATUS / BATTERY_STATUS. NaN, -1: the autopilot does not know
+    bool have_sys = false; uint64_t sys_ms = 0;
     uint32_t sensors_present = 0, sensors_enabled = 0, sensors_health = 0;
-    float battery_v = 0, battery_a = 0; int8_t battery_pct = -1;
+    float battery_v = kUnknown, battery_a = kUnknown; int8_t battery_pct = -1;
     // RC_CHANNELS / SERVO_OUTPUT_RAW
     bool have_rc = false; uint64_t rc_ms = 0;
     uint8_t rc_count = 0; uint16_t rc[8] = {}; uint8_t rc_rssi = 0;
+    bool have_servo = false; uint64_t servo_ms = 0;
     uint16_t servo[4] = {};
 };
 
 // The contract's ego frame: ENU at the drive-axle centre.
 struct Ego {
-    bool   valid = false;        // position and attitude fresh and the EKF reports a position
+    bool   valid = false;        // position and attitude fresh and of the same moment, and the EKF reports a position
     double x = 0, y = 0, z = 0;  // m: east, north, up
     double heading = 0;          // rad, CCW from +x (east)
     float  speed = 0;            // m/s along heading, signed
@@ -134,8 +159,10 @@ struct Health {
     Link link = Link::DOWN; Drive drive = Drive::IDLE;
     uint64_t hb_age_ms = 0;
     mav::ParserStats rx;
-    uint64_t tx_frames = 0, setpoints = 0, clamped = 0, ack_timeouts = 0;
+    uint64_t tx_frames = 0, setpoints = 0, clamped = 0, ack_timeouts = 0, cmds_refused = 0;
+    CmdRefuse last_cmd_refuse = CmdRefuse::OK;
     Ev last_reason = Ev::LINK_DOWN;   // the last transition that stopped or refused driving
+    std::string config_error;
 };
 
 class Terminator {
@@ -152,11 +179,12 @@ public:
     void disconnected(uint64_t now_ms);
     void tick(uint64_t now_ms);                     // every 10..20 ms
 
-    // the command: v m/s forward, omega rad/s + left (ENU). seq is monotone per source: a repeated or
-    // slightly older one is dropped (a restarted publisher, far behind, is accepted).
-    void set_cmd(float v, float omega, uint32_t seq, uint64_t now_ms, CmdSource src = CmdSource::DRIVE);
-    // Ackermann form: omega = v tan(steer) / wheelbase; a wheelbase <= 0 is not a command
-    void set_cmd_ackermann(float v, float steer, float wheelbase, uint32_t seq, uint64_t now_ms);
+    // The commands. Order within a feed is by ts_ms, then seq. Not taken: undated, from the future, cmd_fresh_ms
+    // old, not newer than the feed's last, not finite, steered beyond steer_max, a path other than 0. The feed whose
+    // command comes first after an engage drives until the drive ends; the other is refused. A current command of the
+    // driving feed that cannot be followed ends the drive. A command made before the engage took effect moves nothing.
+    CmdRefuse set_cmd(const TwistCmd& c, uint64_t now_ms);
+    CmdRefuse set_cmd(const SteerCmd& c, uint64_t now_ms);
 
     Refuse arm(uint64_t now_ms);        // rule 5; sent once, never forced
     Refuse disarm(uint64_t now_ms);     // ends driving (zero, HOLD); sent whenever the link is not DOWN
@@ -172,7 +200,7 @@ public:
     Link link() const { return link_; }
     Drive drive() const { return drive_; }
     bool ekf_position_ok() const;       // false when the EKF report is stale
-    bool sticks_neutral() const;        // false when the RC report is stale (and RC was requested)
+    bool sticks_neutral() const { return rc_state() == Refuse::OK; }
     bool rc_fresh() const;
     bool estop_confirmed() const { return estop_confirmed_; }
     size_t pending_commands() const { return slots_.size(); }
@@ -185,6 +213,11 @@ private:
         uint16_t command; uint32_t key2;      // key2: the message id for SET_MESSAGE_INTERVAL, else 0
         float p1, p2; uint8_t max_tries, tries; bool sent; uint64_t sent_ms;
         uint64_t asked_ms;                                              // when it was requested
+        uint32_t from = 0;                                              // HOLD: the mode it is to leave
+        bool ours = false;                                              // HOLD: the end of our own drive
+        uint64_t hb_sent = 0;                                           // heartbeats seen when it left first
+        bool acked = false; uint64_t hb_acked = 0;                      // a stop: accepted, and the heartbeats seen then
+        uint64_t not_before = 0;                                        // the channel did not take it: when to try again
         uint64_t key() const { return (uint64_t(command) << 32) | key2; }
         bool stop() const { return (command == 400 && p1 < 0.5f) || (command == 176 && p2 == float(HOLD)); }
     };
@@ -196,26 +229,36 @@ private:
     void step();
     void check_deadlines();            // what has expired by now_: link, engagement, commands, our own ticks, reports
     void check_requests();             // unsent arm / mode requests whose conditions no longer hold
+    void withdraw(const Slot& s, Refuse why, const char* text);   // its event, if it never left; the caller erases it
+    bool unsent(const Slot& s) const { return !s.sent || (s.tries <= 1 && out_->pending(s.key())); }
+    bool effect_seen(const Slot& s) const;                        // a heartbeat since it left shows what it asked for
     void handle(const mav::Frame& f);
     template <class M> bool tx(const M& m, Out kind, uint64_t key, uint64_t expires);
     bool tx_command(uint16_t cmd, float p1, float p2, uint8_t confirmation, uint64_t key, bool stop, uint64_t expires);
     void request(uint16_t cmd, float p1, float p2, uint8_t tries, uint32_t key2 = 0);
-    void purge_drive_requests();       // pending arm and GUIDED / MANUAL: gone
+    void request_hold(bool ours);
+    void purge_drive_requests(Refuse why = Refuse::BUSY, const char* text = "superseded");       // pending arm and GUIDED / MANUAL: gone
     void pump_commands();
     void request_streams(bool all);
     void send_setpoint(float v, float omega);
     void set_link(Link l);
-    void forget_vehicle();             // samples and identity; mode and armed stay as last seen, for display
+    void lost();                       // the autopilot we knew is gone: DOWN now
+    void forget_vehicle();             // samples and identity; mode and armed stay as last seen
+    bool newer(bool have, uint32_t last_boot, uint32_t boot);     // false: drop the sample (a restart: lost(), too)
     void clear_slots();
+    Refuse rc_state() const;           // STALE_DATA: unknown, STICKS: moved
+    Refuse ekf_state() const;          // STALE_DATA: unknown, EKF: no position
     Refuse arm_blocked() const;        // the conditions, whatever the drive state
     Refuse engage_blocked() const;
     bool guided_unsettled() const;     // GUIDED has gone out and we do not know yet what became of it
     void end_drive(Drive to, bool hold);                        // the only way out of ENGAGING / ACTIVE
     void stop_driving(Drive to, Ev why, bool hold, int32_t value = 0, std::string text = {});   // the same, with its event
+    CmdRefuse take(int feed, float v, float omega, uint64_t ts, uint32_t seq, CmdRefuse form, const std::string& what);
+    void refuse_cmd(CmdRefuse r, const std::string& what, bool now);
     void emit(Ev k, uint32_t code = 0, int32_t value = 0, std::string text = {});
     Stream* stream(uint32_t id);
 
-    Config cfg_; std::unique_ptr<Outbox> own_out_; Outbox* out_; EventFn ev_;
+    std::string config_error_; Config cfg_; std::unique_ptr<Outbox> own_out_; Outbox* out_; EventFn ev_;
     mav::Parser parser_;
     VehicleState vs_;
     uint64_t now_ = 0;
@@ -234,9 +277,14 @@ private:
     uint64_t last_hb_tx_ = 0, last_sp_tx_ = 0, link_since_ = 0;
     std::vector<Slot> slots_;
     std::vector<Stream> streams_;
-    // the command
-    bool have_cmd_ = false; uint64_t cmd_ms_ = 0;
-    bool have_seq_[2] = {false, false}; uint32_t cmd_seq_[2] = {0, 0};
+    bool rc_seen_ = false;             // there was a receiver; it stays needed for as long as this object lives
+    // the commands: each feed's last, and the one that drives
+    struct Feed { bool have = false; uint64_t ts = 0; uint32_t seq = 0; bool moves = false, clamped = false; uint64_t said_ms = 0; };
+    Feed feeds_[2];
+    int owner_ = -1;                   // the feed that drives, -1: none yet
+    struct Refused { uint64_t n = 0, said_ms = 0; bool said = false; };
+    Refused refused_[9]; uint64_t cmds_refused_ = 0; CmdRefuse last_cmd_refuse_ = CmdRefuse::OK;
+    bool have_cmd_ = false; uint64_t cmd_ms_ = 0;      // the driving command; cmd_ms_: when it was made
     float cmd_v_ = 0, cmd_w_ = 0;      // clamped target
     float out_v_ = 0, out_w_ = 0;      // slewed output
     // the drive state's timers

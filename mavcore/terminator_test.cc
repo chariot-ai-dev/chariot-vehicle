@@ -11,6 +11,10 @@ using namespace mavcore;
 
 namespace {
 
+// a command made now
+CmdRefuse twist(Terminator& t, float v, float w, uint32_t seq, uint64_t now) { return t.set_cmd(TwistCmd{v, w, now, seq}, now); }
+CmdRefuse steer(Terminator& t, float v, float angle, uint32_t seq, uint64_t now) { return t.set_cmd(SteerCmd{v, angle, 0, now, seq}, now); }
+
 // The part of ArduRover the connector talks to.
 struct FakeRover {
     uint32_t mode = HOLD; bool armed = false;
@@ -109,7 +113,7 @@ struct Rig {
     void engaged() { armed(); CHECK(t.engage(now) == Refuse::OK); run(1200); }
     uint32_t seq = 0;
     void drive(float v, float w, uint64_t ms) {
-        for (uint64_t end = now + ms; now < end;) { t.set_cmd(v, w, ++seq, now); run(50); }
+        for (uint64_t end = now + ms; now < end;) { twist(t, v, w, ++seq, now); run(50); }
     }
 };
 
@@ -178,7 +182,7 @@ TEST(arm_rules) {
     {   Rig g; g.r.mode = MANUAL; g.up(); CHECK(g.t.arm(g.now) == Refuse::MODE); }
     {   Rig g; g.r.rc[2] = 1700; g.up(); CHECK(g.t.arm(g.now) == Refuse::STICKS); }
     {   Rig g; g.r.ekf_flags = 0; g.up(); CHECK(g.t.arm(g.now) == Refuse::EKF); }
-    {   Rig g; g.up(); g.t.set_cmd(0.3f, 0, 1, g.now); CHECK(g.t.arm(g.now) == Refuse::CMD_NOT_ZERO); }
+    {   Rig g; g.up(); twist(g.t, 0.3f, 0, 1, g.now); CHECK(g.t.arm(g.now) == Refuse::CMD_NOT_ZERO); }
     {   Rig g; g.up(); g.t.estop(g.now); CHECK(g.t.arm(g.now) == Refuse::ESTOP); }
     {   Config c; c.arm_needs_position = true; Rig g(c); g.r.ekf_flags = 0x1; g.up();
         CHECK(g.t.arm(g.now) == Refuse::EKF); }
@@ -224,12 +228,13 @@ TEST(engage_then_commands_flow_as_guided_setpoints) {
     for (size_t i = 1; i < g.r.sps.size(); ++i) CHECK(std::fabs(g.r.sps[i].vx - g.r.sps[i - 1].vx) <= 1.0f * 0.06f);
 }
 
-TEST(commands_are_clamped) {
+TEST(commands_are_clamped_and_keep_their_curvature) {
     Rig g; g.engaged(); g.r.sps.clear();
     g.drive(5.0f, -9.0f, 3000);
-    CHECK_NEAR(g.r.sps.back().vx, 1.0, 1e-5); CHECK_NEAR(g.r.sps.back().yaw_rate, 1.0, 1e-5);
+    CHECK_NEAR(g.r.sps.back().vx, 5.0 / 9, 1e-5); CHECK_NEAR(g.r.sps.back().yaw_rate, 1.0, 1e-5);
     for (auto& s : g.r.sps) { CHECK(std::fabs(s.vx) <= 1.0f + 1e-6f); CHECK(std::fabs(s.yaw_rate) <= 1.0f + 1e-6f); }
     CHECK(g.t.health(g.now).clamped > 0);
+    CHECK_EQ(g.count(Ev::CLAMPED), 1);                // the episode, not every command
     g.drive(-5.0f, 0, 3000);
     CHECK_NEAR(g.r.sps.back().vx, -1.0, 1e-5);
 }
@@ -263,10 +268,13 @@ TEST(rule1_engaged_without_any_command_goes_back_to_hold) {
     for (auto& s : g.r.sps) CHECK_NEAR(s.vx, 0, 1e-9);
 }
 
-TEST(old_and_repeated_sequence_numbers_are_dropped) {
+TEST(old_and_repeated_commands_are_dropped) {
     Rig g; g.engaged();
-    g.t.set_cmd(0.5f, 0, 100, g.now); g.run(100);
-    g.t.set_cmd(0.9f, 0, 100, g.now); g.t.set_cmd(0.9f, 0, 99, g.now);     // repeated, old
+    const TwistCmd c{0.5f, 0, g.now, 100};
+    CHECK(g.t.set_cmd(c, g.now) == CmdRefuse::OK); g.run(100);
+    CHECK(g.t.set_cmd(c, g.now) == CmdRefuse::ORDER);                                      // repeated
+    CHECK(g.t.set_cmd(TwistCmd{0.9f, 0, c.ts_ms - 1, 101}, g.now) == CmdRefuse::ORDER);            // older, whatever its number
+    CHECK(g.t.set_cmd(TwistCmd{0.9f, 0, c.ts_ms, 99}, g.now) == CmdRefuse::ORDER);
     g.run(100);
     for (auto& s : g.r.sps) CHECK(s.vx <= 0.5f + 1e-6f);
     g.run(120);                                       // and they do not refresh the command either
@@ -275,14 +283,14 @@ TEST(old_and_repeated_sequence_numbers_are_dropped) {
 
 TEST(non_finite_command_is_ignored) {
     Rig g; g.engaged();
-    g.t.set_cmd(NAN, 0, 1, g.now); g.t.set_cmd(0.2f, INFINITY, 2, g.now);
+    twist(g.t, NAN, 0, 1, g.now); twist(g.t, 0.2f, INFINITY, 2, g.now);
     g.run(200);
     for (auto& s : g.r.sps) { CHECK(std::isfinite(s.vx) && std::isfinite(s.yaw_rate)); CHECK_NEAR(s.vx, 0, 1e-9); }
 }
 
 TEST(ackermann_command_becomes_a_yaw_rate) {
     Rig g; g.engaged(); g.r.sps.clear();
-    for (int i = 0; i < 40; ++i) { g.t.set_cmd_ackermann(0.5f, 0.3f, 0.6f, ++g.seq, g.now); g.run(50); }
+    for (int i = 0; i < 40; ++i) { steer(g.t, 0.5f, 0.3f, ++g.seq, g.now); g.run(50); }
     CHECK_NEAR(g.r.sps.back().vx, 0.5, 1e-5);
     CHECK_NEAR(g.r.sps.back().yaw_rate, -0.5 * std::tan(0.3) / 0.6, 1e-5);   // steer + left = yaw rate - (NED)
 }
@@ -291,7 +299,7 @@ TEST(signs_forward_reverse_and_in_place) {
     auto out = [](float v, float steer_or_w, bool ack) {
         Rig g; g.engaged();
         for (int i = 0; i < 40; ++i) {
-            if (ack) g.t.set_cmd_ackermann(v, steer_or_w, 0.6f, ++g.seq, g.now); else g.t.set_cmd(v, steer_or_w, ++g.seq, g.now);
+            if (ack) steer(g.t, v, steer_or_w, ++g.seq, g.now); else twist(g.t, v, steer_or_w, ++g.seq, g.now);
             g.run(50);
         }
         CHECK(g.t.drive() == Drive::ACTIVE);
@@ -526,7 +534,7 @@ TEST(engage_ack_lost_but_guided_shown_is_accepted) {
 TEST(a_command_from_before_active_never_moves_the_chair) {
     Rig g; g.armed();
     CHECK(g.t.engage(g.now) == Refuse::OK);
-    g.t.set_cmd(1.0f, 0, 1, g.now);                       // one command, then the publisher dies
+    twist(g.t, 1.0f, 0, 1, g.now);                       // one command, then the publisher dies
     g.run(4000);
     CHECK_EQ(nonzero_sps(g.r), 0);
     CHECK(g.t.drive() == Drive::IDLE); CHECK_EQ(g.r.mode, uint32_t(HOLD));
@@ -562,12 +570,12 @@ TEST(stamps_ahead_of_the_tick_do_not_underflow) {
     for (int i = 0; i < 100; ++i) {                        // rx stamped 2..50 ms ahead of the tick's clock
         g.r.step(g.now);
         if (!g.r.out.empty()) { auto o = std::move(g.r.out); g.r.out.clear(); g.t.on_bytes(o.data(), o.size(), g.now + 2 + i % 49); }
-        g.t.set_cmd(0.5f, 0, ++g.seq, g.now + 30);
+        twist(g.t, 0.5f, 0, ++g.seq, g.now + 30);
         g.t.tick(g.now); g.now += 10;
     }
     CHECK(g.t.link() == Link::UP); CHECK(g.t.drive() == Drive::ACTIVE);
     Rig h; h.up();
-    h.t.set_cmd(0.8f, 0, 1, h.now + 2);
+    twist(h.t, 0.8f, 0, 1, h.now + 2);
     CHECK(h.t.arm(h.now) == Refuse::CMD_NOT_ZERO);
 }
 
@@ -692,28 +700,18 @@ TEST(slew_goes_through_zero_and_keeps_its_limits) {
     CHECK(neg); CHECK_NEAR(g.r.sps.back().vx, -0.8, 1e-5);
 }
 
-TEST(sequence_numbers_restart_wrap_and_two_feeds) {
+TEST(a_restarted_or_wrapped_publisher_drives_on) {
     Rig g; g.engaged();
-    // feed `n` commands 50 ms apart from seq `s0` on, of the drive or the Ackermann feed
-    auto feed = [&](float v, uint32_t s0, int n, bool ack = false, float steer = 0, float wb = 0.6f) {
-        for (int i = 0; i < n; ++i) {
-            if (ack) g.t.set_cmd_ackermann(v, steer, wb, s0 + uint32_t(i), g.now);
-            else g.t.set_cmd(v, 0, s0 + uint32_t(i), g.now);
-            g.run(50);
-        }
+    auto feed = [&](float v, uint32_t s0, int n) {
+        for (int i = 0; i < n; ++i) { CHECK(twist(g.t, v, 0, s0 + uint32_t(i), g.now) == CmdRefuse::OK); g.run(50); }
     };
     feed(0.3f, 5000000, 20);
-    feed(0.6f, 1, 20);                                       // the publisher restarted: accepted
+    feed(0.6f, 1, 20);                                       // the publisher restarted: its commands are newer
     CHECK_NEAR(g.r.sps.back().vx, 0.6, 1e-5);
+    feed(0.5f, 7, 5);                                        // just behind the last number: still newer
     feed(0.2f, 0xFFFFFFF0u, 16);
     feed(0.1f, 0, 20);                                       // wrap
     CHECK_NEAR(g.r.sps.back().vx, 0.1, 1e-5);
-    // the Ackermann feed has its own numbers: a small one is not "old" against the drive feed's
-    feed(0.7f, 3, 20, true);
-    CHECK_NEAR(g.r.sps.back().vx, 0.7, 1e-5);
-    g.t.set_cmd_ackermann(0.9f, 0.2f, 0.0f, 100, g.now); g.t.set_cmd_ackermann(0.9f, 0.2f, -1.0f, 101, g.now);
-    g.t.set_cmd_ackermann(0.9f, NAN, 0.6f, 102, g.now); g.run(100);
-    for (auto& s : g.r.sps) CHECK(s.vx <= 0.7f + 1e-5f);     // not commands
 }
 
 TEST(events_are_delivered_after_the_state_and_callbacks_may_call_back) {
@@ -848,9 +846,10 @@ TEST(pinned_the_estop_latch_does_not_survive_a_restart) {
 
 // 8. AckermannCmd: `wheelbase` is only the scale from steer to yaw rate; at v = 0 no steer turns the chair.
 TEST(pinned_ackermann_wheelbase_is_a_scale_and_cannot_turn_in_place) {
-    auto yaw = [](float v, float steer, float wb) {
-        Rig g; g.engaged(); g.r.sps.clear();
-        for (int i = 0; i < 40; ++i) { g.t.set_cmd_ackermann(v, steer, wb, ++g.seq, g.now); g.run(50); }
+    auto yaw = [](float v, float angle, float wb) {
+        Config c; c.wheelbase = wb;
+        Rig g(c); g.engaged(); g.r.sps.clear();
+        for (int i = 0; i < 40; ++i) { steer(g.t, v, angle, ++g.seq, g.now); g.run(50); }
         return double(-g.r.sps.back().yaw_rate);
     };
     CHECK_NEAR(yaw(0.5f, 0.3f, 0.6f), 2 * yaw(0.5f, 0.3f, 1.2f), 1e-5);
@@ -858,7 +857,9 @@ TEST(pinned_ackermann_wheelbase_is_a_scale_and_cannot_turn_in_place) {
     CHECK_NEAR(yaw(0.8f, 1.2f, 0.6f), 1.0, 1e-5);                   // clamped to omega_max
 }
 
-// 9. The number a reader of MavReply sees; system.mavlink's MavRefuse names only 0 to 10.
-TEST(pinned_stale_data_is_refusal_eleven) { CHECK_EQ(int(Refuse::STALE_DATA), 11); }
+// 9. The numbers a reader of MavReply and MavEvent sees; system.mavlink names them.
+TEST(pinned_stale_data_is_refusal_eleven) { CHECK_EQ(int(Refuse::STALE_DATA), 11); CHECK_EQ(int(Refuse::CONFIG), 12);
+    CHECK_EQ(int(Ev::REPLY), 21); CHECK_EQ(int(Ev::WITHDRAWN), 22); CHECK_EQ(int(Ev::CONDITION_LOST), 23); CHECK_EQ(int(Ev::CMD_REFUSED), 24);
+    CHECK_EQ(int(CmdRefuse::DISABLED), 8); }
 
 CHECK_MAIN()

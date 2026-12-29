@@ -17,6 +17,8 @@ struct MavHub {
     mavcore::Connector link;                 // the transport, the received bytes and their connection
     std::mutex mu;                           // emitter
     MavCtrl* emitter = nullptr;
+    std::mutex term_mu;                      // every use of the terminator; before mu
+    mavcore::Terminator* term = nullptr;     // MavCtrl's, from its init to MavLink's do_stop
     std::atomic<uint64_t> reopens{0};
     static MavHub& instance() { static MavHub h; return h; }
 };
