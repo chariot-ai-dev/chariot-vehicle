@@ -214,7 +214,7 @@ bool Terminator::next(bool all) {
     size_t best = kStops;
     for (size_t i = 0; i < kStops; ++i) {
         const Stop& s = stops_[i];
-        if (!s.want || s.shown || now_ < s.due) continue;
+        if (!may_send(i) || now_ < s.due) continue;
         if (best == kStops) { best = i; continue; }
         const Stop& b = stops_[best];
         if (b.tries > 0 && (s.tries == 0 || s.sent_ms < b.sent_ms)) best = i;
@@ -284,6 +284,7 @@ void Terminator::finished() {
         Stop& s = stops_[out_.stop];
         s.sent = true; s.sent_ms = now_; s.acked = false;
         if (s.tries++ == 0) s.first_ms = now_;
+        if (s.left_ms == 0) s.left_ms = now_;
         s.due = now_ + (s.tries < cfg_.ack_tries ? cfg_.ack_timeout_ms : cfg_.stop_slow_ms);
         (out_.stop == kHold ? mode_sent_ : arm_sent_) = true;
     } else if (!out_.spoilt && out_.what == Frame::REQUEST) {
@@ -316,14 +317,26 @@ void Terminator::require(size_t i) {
     s = Stop{}; s.want = true; s.since = s.due = now_;
 }
 bool Terminator::stopping() const { return std::any_of(stops_, stops_ + kStops, [](const Stop& s) { return s.want; }); }
+
+// It stands until a heartbeat shows the effect, but it is not sent into silence without end. The controller brakes by
+// itself when the setpoints end, so after a while another HOLD stops nothing any more; but one that still arrives
+// takes MANUAL from a passenger who drives. After stop_unheard_ms without a heartbeat the next one decides. The time
+// of a forced disarm counts from when it first left: nothing else does what it does, so it is never given up unsent.
+bool Terminator::may_send(size_t i) const {
+    const Stop& s = stops_[i];
+    if (!s.want || s.shown) return false;
+    const uint64_t from = i == kForce ? s.left_ms : s.since;
+    return from == 0 || age(std::max(from, vs_.hb_ms)) < cfg_.stop_unheard_ms;
+}
+
 bool Terminator::stop_due() const {
     if (out_.what == Frame::STOP || out_.what == Frame::ZERO) return true;               // the rest of one
-    for (const Stop& s : stops_) if (s.want && !s.shown && now_ >= s.due) return true;
+    for (size_t i = 0; i < kStops; ++i) if (may_send(i) && now_ >= stops_[i].due) return true;
     return zero_due();
 }
 bool Terminator::stop_waits() const {
     if (out_.what == Frame::STOP) return true;
-    for (const Stop& s : stops_) if (s.want && s.tries == 0) return true;
+    for (size_t i = 0; i < kStops; ++i) if (may_send(i) && stops_[i].tries == 0) return true;
     return false;
 }
 
@@ -340,6 +353,10 @@ void Terminator::stop_evidence() {
     if (!ch_->current()) return;
     auto shown = [&](size_t i) {
         const Stop& s = stops_[i];
+        // A person has taken the chair: MANUAL, which is also what the controller shows while the joystick drives. The
+        // HOLD is answered, left or not. Was the mode MANUAL when it was asked for, only an accepted HOLD in between
+        // tells a person's new choice from a HOLD that got lost.
+        if (i == kHold && s.want && vs_.mode == MANUAL && (s.from != MANUAL || s.acked)) return true;
         if (!s.want || !s.sent || rx_now_ <= s.sent_ms) return false;
         if (i != kHold) return !vs_.armed;
         // A HOLD that is to end GUIDED is also done if the mode is a third one: someone else chose it, and another
@@ -351,7 +368,8 @@ void Terminator::stop_evidence() {
         Stop& s = stops_[i];
         const bool here = shown(i);
         if (here && (!estop || both)) { s = Stop{}; continue; }
-        s.shown = here;                                                 // an e-stop: both, in one heartbeat
+        if (i == kHold && s.from == MANUAL) s.from = vs_.mode;
+        s.shown = here; s.taken = here && i == kHold && vs_.mode == MANUAL;     // an e-stop: both, in one heartbeat
         if (!here && s.acked) { s.acked = false; s.due = now_; }        // that ACK was another command's
     }
     if (estop && both) estop_confirmed_ = true;
@@ -424,7 +442,7 @@ void Terminator::disconnected(uint64_t now) {
     hb_sent_ = sp_sent_ = false; hb_not_before_ = 0;     // the new connection hears from us at once
     out_.what = Frame::NONE; out_begun_ = false; arm_sent_ = mode_sent_ = false;
     for (Stop& s : stops_) {                             // and gets every stop that nobody has confirmed
-        s.tries = 0; s.first_ms = 0; s.due = now_; s.acked = s.shown = s.said = false;
+        s.tries = 0; s.first_ms = 0; s.due = now_; s.acked = s.said = false; s.shown = s.taken;
     }
     leave();
 }

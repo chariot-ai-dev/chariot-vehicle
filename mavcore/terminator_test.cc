@@ -799,8 +799,9 @@ TEST(pinned_stick_yield_requests_hold_and_can_undo_a_switch_to_manual) {
         CHECK_EQ(h.r.count_cmd(176, HOLD), 5); CHECK_EQ(h.r.count_cmd(176), 5); }
 }
 
-// 4. A link that goes stale while driving: HOLD at once, then after 0.5 and 1 s and every second, also when DOWN.
-TEST(pinned_stale_link_hold_is_repeated_without_end) {
+// 4. A link that goes stale while driving: HOLD at once, then after 0.5 and 1 s and every second, also when DOWN,
+//    until 10 s after the last heartbeat.
+TEST(pinned_stale_link_hold_is_repeated_for_ten_seconds) {
     Rig g; g.engaged(); g.drive(0.5f, 0, 1000);
     g.r.silent = true; g.r.cmds.clear(); g.r.cmd_ms.clear();
     g.drive(0.5f, 0, 7000);
@@ -810,6 +811,8 @@ TEST(pinned_stale_link_hold_is_repeated_without_end) {
     std::vector<uint64_t> at; for (size_t i = 0; i < g.r.cmds.size(); ++i) if (g.r.cmds[i].command == 176) at.push_back(g.r.cmd_ms[i]);
     for (size_t i = 1; i < at.size(); ++i) CHECK_EQ(at[i] - at[i - 1], uint64_t(i < 3 ? 500 : 1000));
     const size_t n = g.r.sps.size(); g.drive(0.5f, 0, 2000); CHECK_EQ(g.r.sps.size(), n);
+    g.drive(0.5f, 0, 5000); const int last = g.r.count_cmd(176, HOLD); CHECK(last >= 9 && last <= 11);
+    g.drive(0.5f, 0, 10000); CHECK_EQ(g.r.count_cmd(176, HOLD), last);
     // while the passenger drives (we were not driving), a stale link sends no HOLD
     Rig h; h.r.mode = MANUAL; h.r.armed = true; h.up(); h.r.cmds.clear(); h.r.silent = true; h.run(7000);
     CHECK_EQ(h.r.count_cmd(176), 0); CHECK(h.r.sps.empty());

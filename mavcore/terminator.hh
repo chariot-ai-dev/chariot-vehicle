@@ -94,7 +94,8 @@ struct Config {
     uint32_t engage_timeout_ms = 3000;
     uint32_t ack_timeout_ms = 500;
     uint8_t  ack_tries = 3;          // stream requests; arm / GUIDED / MANUAL are sent ONCE
-    uint32_t stop_slow_ms = 1000;    // a stop without effect: ack_tries times every ack_timeout_ms, then this often, without end
+    uint32_t stop_slow_ms = 1000;    // a stop without effect: ack_tries times every ack_timeout_ms, then this often
+    uint32_t stop_unheard_ms = 10000;   // without a heartbeat, a stop that stands is sent for this long, then not until one comes
     uint32_t refused_quiet_ms = 2100;    // after a refused mode request: the controller wants 2 s without one
     uint32_t data_stale_ms = 1500;   // RC and EKF reports older than this are unknown, not "fine"
     float    v_max = 1.0f;           // m/s      (rule 7)
@@ -243,10 +244,11 @@ private:
     struct Stop {
         bool want = false, strict = false;    // strict: HOLD itself; else any mode that somebody else has chosen since
         uint32_t from = 0;                    // HOLD: the mode it is to leave
-        uint64_t since = 0, due = 0;
+        uint64_t since = 0, due = 0, left_ms = 0;                       // left_ms: when it left for the first time
         bool sent = false; uint64_t sent_ms = 0;                        // it has left completely, last at sent_ms
         uint32_t tries = 0; uint64_t first_ms = 0;                      // on this connection
         bool acked = false, shown = false, said = false;                // shown: but not yet together with the others
+        bool taken = false;                                             // HOLD: a person drives instead; no new connection asks again
     };
     // What dispatch() writes, or has begun to write.
     struct Frame {
@@ -273,6 +275,7 @@ private:
     // stops
     void require(size_t stop);
     bool stopping() const;
+    bool may_send(size_t i) const;     // a stop that stands, its effect not shown, and not into silence for ever
     bool stop_due() const;
     bool zero_due() const;
     void stop_evidence();              // on a heartbeat

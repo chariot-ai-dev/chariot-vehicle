@@ -144,10 +144,12 @@ TEST(the_operator_is_told_to_use_the_release_switch) {
 }
 
 TEST(a_hold_is_not_repeated_over_someone_elses_mode) {
+    for (uint32_t other : {uint32_t(MANUAL), uint32_t(LOITER)}) {
     Bench b; b.active(); b.at(1060); b.t.disengage(b.now); b.tick();
-    b.at(1100); b.good(MANUAL);                                      // the passenger took it, our HOLD was not answered
-    for (uint64_t s = 1110; s < 4000; s += 10) { b.at(s); if (s % 50 == 0) b.good(MANUAL); b.tick(); }
+    b.at(1100); b.good(other);                                       // someone took it, our HOLD was not answered
+    for (uint64_t s = 1110; s < 4000; s += 10) { b.at(s); if (s % 50 == 0) b.good(other); b.tick(); }
     CHECK_EQ(b.cmds(176, float(HOLD)), 1); CHECK_EQ(b.t.pending_commands(), size_t(0));
+    }
 }
 
 TEST(a_disarm_is_done_when_a_heartbeat_shows_it) {

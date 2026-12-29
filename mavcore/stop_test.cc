@@ -521,8 +521,72 @@ TEST(a_stop_does_not_need_to_hear_the_autopilot) {
     b.blocked = false; b.at(6100); b.tick(); CHECK(starts(order(b), "FHZ"));
     for (auto& g : b.got) if (g.cmd) { CHECK_EQ(g.sys, 1); CHECK_EQ(g.comp, 1); }
     b.got.clear(); for (uint64_t s = 6110; s <= 16100; s += 10) { b.at(s); b.tick(); }
-    const int f = b.cmds(400, 21196.0f); CHECK(f >= 9 && f <= 12);                             // slowly, without end
+    CHECK_EQ(b.cmds(400, 21196.0f), 10);                           // it left at 6100, and into silence for 10 s: see below
     CHECK(b.t.health(b.now).stop_tries >= 10); CHECK_EQ(b.t.health(b.now).stop_age_ms, uint64_t(16100 - 1060)); CHECK_EQ(b.count(Ev::ACK_TIMEOUT), 2);
+}
+
+TEST(a_stop_is_not_sent_into_silence_for_ever) {
+    // disengaged while the passenger can take over; nothing is heard any more
+    for (bool reopen : {false, true}) {
+        Bench b; b.active(); b.got.clear(); b.at(1060); b.t.disengage(b.now); std::vector<uint64_t> at;
+        for (uint64_t s = 1070; s <= 40000; s += 10) { b.at(s); if (reopen && s % 3000 == 0) b.reopen(); b.tick(); }
+        uint64_t last = 0; for (auto& g : b.got) if (is_hold(g)) last = g.ms;
+        CHECK(last >= 10000 && last < 11050); if (!reopen) CHECK_EQ(b.cmds(176, float(HOLD)), 11);       // 10 s after the last heartbeat (1050)
+        // it stands all the same
+        CHECK_EQ(b.t.health(b.now).stops, 2u); CHECK(b.t.health(b.now).stop_age_ms > 38000);
+        CHECK(b.t.arm(b.now) != Refuse::OK); CHECK(b.t.engage(b.now) != Refuse::OK);
+        // telemetry alone proves nothing and starts nothing; a heartbeat that shows GUIDED does
+        b.got.clear(); b.at(40010); b.ack(511); b.tick(); CHECK_EQ(b.cmds(176, float(HOLD)), 0);
+        b.at(40020); b.hb(GUIDED, true); b.tick(); CHECK_EQ(b.cmds(176, float(HOLD)), 1);
+        b.at(40030); b.good(HOLD); b.att(); b.tick(); CHECK_EQ(b.t.health(b.now).stops, 0u); CHECK_EQ(b.cmds(176, float(HOLD)), 1);
+    }
+    // other frames are no heartbeat: the mode is as unknown as before
+    Bench e; e.active(); e.got.clear(); e.at(1060); e.t.disengage(e.now);
+    for (uint64_t s = 1070; s <= 20000; s += 10) { e.at(s); if (s % 50 == 0) e.rc(); e.tick(); }
+    CHECK_EQ(e.cmds(176, float(HOLD)), 11);
+    // and one that shows MANUAL ends it: the passenger is not disturbed
+    Bench c; c.active(); c.at(1060); c.t.disengage(c.now); for (uint64_t s = 1070; s <= 20000; s += 10) { c.at(s); c.tick(); }
+    c.got.clear(); c.at(20010); c.hb(MANUAL, true); c.tick(); CHECK_EQ(c.cmds(176), 0); CHECK_EQ(c.t.health(c.now).stops, 0u);
+}
+
+TEST(an_estop_that_never_left_is_not_given_up) {
+    Bench b; b.active(); b.got.clear(); b.blocked = true; b.at(1060); b.t.estop(b.now);
+    for (uint64_t s = 1070; s <= 30000; s += 10) { b.at(s); b.tick(); }
+    b.blocked = false;
+    for (uint64_t s = 30010; s <= 60000; s += 10) { b.at(s); b.tick(); }
+    CHECK_EQ(b.cmds(400, 21196.0f), 11); CHECK_EQ(b.cmds(176, float(HOLD)), 0);                // the disarm for 10 s; HOLD adds nothing by now
+    b.got.clear(); b.at(60010); b.hb(GUIDED, true); b.tick(); CHECK_EQ(b.cmds(400, 21196.0f), 1); CHECK_EQ(b.cmds(176, float(HOLD)), 1);      // both when it is heard again
+}
+
+TEST(a_person_in_manual_answers_a_hold_but_no_forced_disarm) {
+    // the connector's HOLD, answered or still waiting for the channel, and the passenger takes the stick
+    for (bool blocked : {false, true}) {
+        Bench b; b.active(); b.got.clear(); b.blocked = blocked; b.at(1060); b.t.disengage(b.now); b.at(1100); b.hb(MANUAL, true); b.tick();
+        b.blocked = false; CHECK_EQ(b.t.health(b.now).stops, 0u);
+        for (uint64_t s = 1110; s <= 4000; s += 10) { b.at(s); if (s % 50 == 0) b.good(MANUAL); b.tick(); }
+        CHECK_EQ(b.cmds(176, float(HOLD)), blocked ? 0 : 1);
+    }
+    // e-stop: HOLD ends, the disarm goes on, over a new connection too, until the chair is disarmed
+    Bench b; b.active(); b.got.clear(); b.at(1060); b.t.estop(b.now); b.at(1100); b.hb(MANUAL, true);
+    for (uint64_t s = 1110; s <= 4000; s += 10) { b.at(s); if (s == 2500) b.reopen(); if (s % 50 == 0 && s != 2500) b.good(MANUAL); b.tick(); }
+    CHECK_EQ(b.cmds(176, float(HOLD)), 1); CHECK(b.cmds(400, 21196.0f) >= 4); CHECK(!b.t.estop_confirmed()); CHECK(b.t.release(b.now) == Refuse::ESTOP);
+    // not even if the disarm was accepted
+    b.at(4010); b.ack(400); b.at(4050); b.hb(MANUAL, true); b.tick(); CHECK(b.t.health(b.now).stops & 1u); CHECK(!b.t.estop_confirmed());
+    // back in GUIDED it is nobody's choice any more
+    b.got.clear(); b.at(4100); b.hb(GUIDED, true); b.tick(); CHECK(b.cmds(176, float(HOLD)) == 1);
+    b.at(4200); b.hb(MANUAL, false); CHECK(b.t.estop_confirmed());
+}
+
+TEST(a_hold_asked_for_in_manual_is_not_answered_by_that_manual) {
+    auto ask = [](Bench& b) { b.up(); b.at(1100); b.hb(MANUAL, true); b.tick(); b.got.clear(); b.at(1110); CHECK(b.t.set_mode(HOLD, b.now) == Refuse::OK); b.tick(); };
+    Bench b; ask(b);                                               // lost: asked again
+    for (uint64_t s = 1120; s <= 2200; s += 10) { b.at(s); if (s % 50 == 0) b.good(MANUAL); b.tick(); }
+    CHECK_EQ(b.cmds(176, float(HOLD)), 3); CHECK_EQ(b.t.health(b.now).stops, 2u);
+    Bench c; ask(c); c.at(1120); c.ack(176);                       // accepted, and then the passenger chose MANUAL again
+    for (uint64_t s = 1130; s <= 4000; s += 10) { c.at(s); if (s % 50 == 0) c.good(MANUAL); c.tick(); }
+    CHECK_EQ(c.cmds(176, float(HOLD)), 1); CHECK_EQ(c.t.health(c.now).stops, 0u);
+    Bench d; ask(d); d.at(1200); d.hb(GUIDED, true); d.tick(); CHECK_EQ(d.t.health(d.now).stops, 2u);      // or left it and came back
+    d.at(1300); d.hb(MANUAL, true); CHECK_EQ(d.t.health(d.now).stops, 0u);
 }
 
 TEST(only_the_connection_that_is_there_confirms_a_stop) {
@@ -552,7 +616,7 @@ TEST(only_a_report_from_after_it_had_left_confirms_a_stop) {
     CHECK(!b.t.estop_confirmed()); b.at(1080); CHECK(b.t.release(b.now) == Refuse::ESTOP);
     b.blocked = false; b.tick(); CHECK(starts(order(b), "FHZ")); CHECK(b.t.release(b.now) == Refuse::ESTOP);
     // disarmed in a third mode is no e-stop: someone can arm again and drive on
-    b.at(1090); b.hb(MANUAL, false); CHECK(!b.t.estop_confirmed()); CHECK_EQ(b.t.health(b.now).stops, 3u);
+    b.at(1090); b.hb(LOITER, false); CHECK(!b.t.estop_confirmed()); CHECK_EQ(b.t.health(b.now).stops, 3u);
     // the two halves in two heartbeats are no proof
     b.at(1100); b.hb(GUIDED, false); CHECK(!b.t.estop_confirmed()); b.at(1200); b.hb(HOLD, true); CHECK(!b.t.estop_confirmed());
     b.at(1300); b.hb(HOLD, false); CHECK(b.t.estop_confirmed());
