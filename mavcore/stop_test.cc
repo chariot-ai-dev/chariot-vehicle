@@ -397,7 +397,7 @@ TEST(a_link_gap_is_noticed_although_the_link_is_back) {
 
 namespace {
 // what the autopilot must not get: motion whose command is 300 ms old
-int too_old(const Bench& b) { int k = 0; for (auto& g : b.got) k += g.id == 84 && (g.vx != 0 || g.w != 0) && g.ms - g.date >= 300; return k; }
+int too_old(const Bench& b) { int k = 0; for (auto& g : b.got) k += g.id == 84 && (g.vx != 0 || g.w != 0) && g.date && g.ms - g.date >= 300; return k; }
 std::string order(const Bench& b, size_t from = 0) {               // F D H Z M(otion) A(rm) h(eartbeat) i(nterval) .
     std::string s;
     for (size_t i = from; i < b.got.size(); ++i) {
@@ -443,7 +443,7 @@ TEST(half_a_setpoint_is_judged_again_after_every_piece) {
 TEST(a_pause_in_the_ticks_own_callback_counts) {
     // one stream, whose requests stay unanswered: the tick that says so has a setpoint to send, and nothing before it
     Config k; k.hz_local_pos = k.hz_global_pos = k.hz_gps = k.hz_ekf = k.hz_sys = k.hz_battery = k.hz_rc = k.hz_servo = 0;
-    Bench b(k); b.active(); bool once = false;
+    Bench b(k); b.dates = false; b.active(); bool once = false;
     b.on_event = [&](const Event& e) { if (e.kind == Ev::ACK_TIMEOUT && !once) { once = true; b.got.clear(); b.now += 370; } };
     for (uint64_t s = 1100; !once && s < 9000; s += 50) { b.at(s); b.good(GUIDED); b.cmd(0.5f, uint32_t(s)); b.tick(); }
     CHECK(once); CHECK_EQ(b.moving(), 0); CHECK_EQ(too_old(b), 0); CHECK(b.t.drive() == Drive::IDLE);
@@ -554,8 +554,8 @@ TEST(a_stop_does_not_need_to_hear_the_autopilot) {
     b.blocked = false; b.at(6100); b.tick(); CHECK(starts(order(b), "FHZ"));
     for (auto& g : b.got) if (g.cmd) { CHECK_EQ(g.sys, 1); CHECK_EQ(g.comp, 1); }
     b.got.clear(); for (uint64_t s = 6110; s <= 16100; s += 10) { b.at(s); b.tick(); }
-    CHECK_EQ(b.cmds(400, 21196.0f), 10);                           // it left at 6100, and into silence for 10 s: see below
-    CHECK(b.t.health(b.now).stop_tries >= 10); CHECK_EQ(b.t.health(b.now).stop_age_ms, uint64_t(16100 - 1060)); CHECK_EQ(b.count(Ev::ACK_TIMEOUT), 2);
+    CHECK_EQ(b.cmds(400, 21196.0f), 5);                            // 6100, 6600, 7100 and each second, but not 10 s after it was asked for
+    CHECK(b.t.health(b.now).stop_tries >= 5); CHECK_EQ(b.t.health(b.now).stop_age_ms, uint64_t(16100 - 1060)); CHECK_EQ(b.count(Ev::ACK_TIMEOUT), 2);
 }
 
 TEST(a_stop_is_not_sent_into_silence_for_ever) {
@@ -582,12 +582,12 @@ TEST(a_stop_is_not_sent_into_silence_for_ever) {
     c.got.clear(); c.at(20010); c.hb(MANUAL, true); c.tick(); CHECK_EQ(c.cmds(176), 0); CHECK_EQ(c.t.health(c.now).stops, 0u);
 }
 
-TEST(an_estop_that_never_left_is_not_given_up) {
+TEST(an_estop_that_never_left_still_stands) {
     Bench b; b.active(); b.got.clear(); b.blocked = true; b.at(1060); b.t.estop(b.now);
     for (uint64_t s = 1070; s <= 30000; s += 10) { b.at(s); b.tick(); }
     b.blocked = false;
     for (uint64_t s = 30010; s <= 60000; s += 10) { b.at(s); b.tick(); }
-    CHECK_EQ(b.cmds(400, 21196.0f), 11); CHECK_EQ(b.cmds(176, float(HOLD)), 0);                // the disarm for 10 s; HOLD adds nothing by now
+    CHECK_EQ(b.cmds(400, 21196.0f), 0); CHECK_EQ(b.cmds(176, float(HOLD)), 0); CHECK_EQ(b.t.health(b.now).stops, 3u);        // who drives by now is not known
     b.got.clear(); b.at(60010); b.hb(GUIDED, true); b.tick(); CHECK_EQ(b.cmds(400, 21196.0f), 1); CHECK_EQ(b.cmds(176, float(HOLD)), 1);      // both when it is heard again
 }
 
@@ -599,10 +599,10 @@ TEST(a_person_in_manual_answers_a_hold_but_no_forced_disarm) {
         for (uint64_t s = 1110; s <= 4000; s += 10) { b.at(s); if (s % 50 == 0) b.good(MANUAL); b.tick(); }
         CHECK_EQ(b.cmds(176, float(HOLD)), blocked ? 0 : 1);
     }
-    // e-stop: HOLD ends, the disarm goes on, over a new connection too, until the chair is disarmed
+    // e-stop: HOLD ends, the disarm goes on. On a new connection the person has the chair, and it stands
     Bench b; b.active(); b.got.clear(); b.at(1060); b.t.estop(b.now); b.at(1100); b.hb(MANUAL, true);
     for (uint64_t s = 1110; s <= 4000; s += 10) { b.at(s); if (s == 2500) b.reopen(); if (s % 50 == 0 && s != 2500) b.good(MANUAL); b.tick(); }
-    CHECK_EQ(b.cmds(176, float(HOLD)), 1); CHECK(b.cmds(400, 21196.0f) >= 4); CHECK(!b.t.estop_confirmed()); CHECK(b.t.release(b.now) == Refuse::ESTOP);
+    CHECK_EQ(b.cmds(176, float(HOLD)), 1); CHECK_EQ(b.cmds(400, 21196.0f), 3); CHECK(!b.t.estop_confirmed()); CHECK(b.t.release(b.now) == Refuse::ESTOP);
     // not even if the disarm was accepted
     b.at(4010); b.ack(400); b.at(4050); b.hb(MANUAL, true); b.tick(); CHECK(b.t.health(b.now).stops & 1u); CHECK(!b.t.estop_confirmed());
     // back in GUIDED it is nobody's choice any more
@@ -653,7 +653,7 @@ TEST(only_the_connection_that_is_there_confirms_a_stop) {
     b.on_event = [&](const Event& e) { if (e.kind == Ev::MODE && !once) { once = true; b.reopen(); b.got.clear(); } };
     b.at(1070); b.tick(); CHECK(once); CHECK(!b.t.estop_confirmed());
     b.at(1075); b.hb(GUIDED, true); b.tick();
-    CHECK(starts(order(b), "FHZ")); b.at(1080); CHECK(b.t.release(b.now) == Refuse::ESTOP);
+    CHECK(starts(order(b), "HZ")); CHECK_EQ(b.cmds(400, 21196.0f), 1); b.at(1080); CHECK(b.t.release(b.now) == Refuse::ESTOP);
     b.at(1100); b.hb(HOLD, false); CHECK(b.t.estop_confirmed()); CHECK(b.t.release(b.now) == Refuse::OK);
     // and while the very report is being handled
     Bench c; c.active(); c.at(1060); c.t.estop(c.now); c.on_event = [&](const Event& e) { if (e.kind == Ev::DISARMED) c.reopen(); };
@@ -663,7 +663,7 @@ TEST(only_the_connection_that_is_there_confirms_a_stop) {
     Bench d; d.active(); d.at(1060); d.t.estop(d.now); d.reopen(); d.got.clear();
     mav::Heartbeat h; h.type = 10; h.autopilot = 3; h.custom_mode = HOLD; h.base_mode = 1; h.system_status = 4; h.mavlink_version = 3;
     uint8_t f[mav::kMaxFrame]; const size_t n = mav::encode_msg(1, 1, 0, h, f);
-    d.at(1070); d.t.on_bytes(f, n, d.now); CHECK(!d.t.estop_confirmed()); d.tick(); CHECK(starts(order(d), "FHZ"));
+    d.at(1070); d.t.on_bytes(f, n, d.now); CHECK(!d.t.estop_confirmed()); d.tick(); CHECK(starts(order(d), "HZ")); CHECK_EQ(d.cmds(400), 0);
 }
 
 TEST(only_a_report_from_after_it_had_left_confirms_a_stop) {
@@ -809,9 +809,10 @@ TEST(the_rest_of_a_stop_is_not_sent_into_silence_either) {
         b.at(11200); b.hb(GUIDED, true); CHECK_EQ(b.cmds(176, float(HOLD)), 1);                // it stands: heard again, it goes out
         Bench c; c.active(); c.got.clear(); c.at(1060); c.short_left = cut; c.t.disengage(c.now); silent(c, 11040);
         c.at(11049); c.tick(); CHECK_EQ(c.cmds(176, float(HOLD)), 1);                          // 9999 ms after the heartbeat
-        // a forced disarm is never given up unsent, and half of it is unsent
+        // half a forced disarm is unsent, and stands
         Bench f; f.active(); f.got.clear(); f.at(1060); f.short_left = cut; f.t.estop(f.now); silent(f, 11100);
-        f.at(11110); f.tick(); CHECK(starts(order(f), "F")); CHECK_EQ(f.rx.stats().crc_errors, uint64_t(0)); CHECK_EQ(f.cmds(176), 0);
+        f.at(11110); f.tick(); CHECK_EQ(f.cmds(400), 0); CHECK_EQ(f.rx.stats().crc_errors, uint64_t(1)); CHECK_EQ(f.cmds(176), 0);
+        f.at(11200); f.hb(GUIDED, true); CHECK(starts(order(f).substr(order(f).find('F')), "FH"));
     }
 }
 
@@ -886,10 +887,10 @@ TEST(what_left_on_the_old_connection_proves_nothing_on_the_new_one) {
         c.reopen(); c.blocked = true; c.got.clear(); c.at(1070); c.hb(HOLD, false); c.tick(); CHECK(c.t.health(c.now).stops != 0u);
         c.blocked = false; c.at(1080); c.tick(); CHECK(starts(order(c), disarm ? "D" : "H")); c.at(1090); c.hb(HOLD, false); CHECK_EQ(c.t.health(c.now).stops, 0u);
     }
-    // nor is the forced disarm given up on a connection on which it has not left
+    // after 10 s nothing goes out on it before a heartbeat
     Bench d; d.active(); d.at(1060); d.t.estop(d.now); for (uint64_t s = 1070; s <= 15000; s += 10) { d.at(s); d.tick(); }
     d.got.clear(); d.reopen(); for (uint64_t s = 15010; s <= 40000; s += 10) { d.at(s); d.tick(); }
-    CHECK_EQ(d.cmds(400, 21196.0f), 11); CHECK_EQ(d.cmds(176), 0);
+    CHECK_EQ(d.cmds(400), 0); CHECK_EQ(d.cmds(176), 0); d.at(40010); d.hb(GUIDED, true); CHECK_EQ(d.cmds(400, 21196.0f), 1); CHECK_EQ(d.cmds(176, float(HOLD)), 1);
 }
 
 TEST(a_manual_from_before_the_request_does_not_answer_it) {
@@ -981,13 +982,195 @@ TEST(the_normal_requests_carry_the_custom_mode_flag) {
     CHECK(modes >= 3); CHECK(b.cmds(176, float(GUIDED)) == 1 && b.cmds(176, float(MANUAL)) == 1 && b.cmds(176, float(HOLD)) >= 1);
 }
 
-TEST(a_setpoint_carries_the_time_of_its_command) {
-    Bench b; b.active(); b.got.clear();
-    for (uint64_t s = 1060; s <= 1310; s += 10) { b.at(s); if (s % 50 == 0) b.good(GUIDED); b.tick(); }
-    CHECK(b.sps().size() >= 4); for (auto& g : b.sps()) CHECK_EQ(g.date, 1020u);               // not of the sending
-    b.got.clear(); b.at(1320); b.tick(); CHECK(!b.sps().empty()); CHECK_EQ(check::last(b.sps()).date, 1320u);       // a stop's zero is made now
-    Bench c; c.up(); c.at(1ull << 32); c.t.estop(c.now);           // 0 means undated: a clock that reads 0 is sent as 1
-    CHECK_EQ(c.sps().size(), size_t(1)); if (!c.sps().empty()) CHECK_EQ(check::nth(c.sps(), 0).date, 1u);
+// ---- 8. the date in a setpoint: the controller's own clock, echoed ---------------------------------------------
+
+namespace {
+// what the chair's controller does with a date: 0 is none, 300 ms is the oldest, 20 ms ahead the youngest
+bool taken(uint32_t ctl, uint32_t date) { const int32_t a = int32_t(ctl - date); return date != 0 && a >= -20 && a <= 300; }
+}  // namespace
+
+TEST(a_setpoint_carries_the_controllers_time_of_its_command) {
+    // the two clocks have nothing to do with each other, and either may wrap in the middle
+    for (long lead : {0L, 7000L, -7000L, 1000L + 1600L, -(1L << 32) + 2600L, 1L << 31, (1L << 31) + 1500L}) {
+        Bench b; b.lead = lead; b.active(); b.got.clear(); int ok = 0, no = 0;
+        for (uint64_t s = 1060; s <= 4000; s += 10) {
+            b.at(s); if (s % 50 == 0) { b.good(GUIDED); if (s % 200 == 0) b.cmd(0.5f, uint32_t(s)); }
+            const size_t n = b.sps().size(); b.tick();
+            for (size_t i = n; i < b.sps().size(); ++i) {
+                const Got g = b.sps()[i]; (taken(b.ctl(), g.date) ? ok : no)++;
+                const uint64_t made = s < 1200 ? 1020 : s / 200 * 200;             // of the command, not of the sending
+                CHECK(int32_t(uint32_t(long(made) - lead) - g.date) >= 0 && int32_t(uint32_t(long(made) - lead) - g.date) <= 1);
+            }
+        }
+        CHECK(ok > 50); CHECK_EQ(no, 0);
+        // a stop's zero is made now
+        b.got.clear(); b.at(4010); b.t.disengage(b.now); CHECK_EQ(b.sps().size(), size_t(1)); CHECK(b.sps().empty() || b.ctl() - check::nth(b.sps(), 0).date <= 1u);
+    }
+    Bench z; z.lead = 1100; z.active(); z.at(1100); z.att(); z.got.clear(); z.t.disengage(z.now);       // exactly 0 would mean: no date
+    CHECK_EQ(z.sps().size(), size_t(1)); CHECK_EQ(check::nth(z.sps(), 0).date, 0xFFFFFFFFu);
+}
+
+TEST(a_date_is_never_younger_than_its_command) {
+    // reports are held up on their way: the least delayed one of the last second counts, and for no longer
+    auto late = [](Bench& b, uint64_t delay) { b.att(uint32_t(b.now - delay)); };
+    Bench b; b.active(); b.got.clear(); b.at(1100); late(b, 3); b.at(1200); late(b, 80); b.at(1290); late(b, 0); b.at(1300); late(b, 8); b.t.disengage(b.now);
+    CHECK_EQ(check::nth(b.sps(), 0).date, 1300u);
+    // 1000 ms after it was read the best one still counts; then the next best
+    for (uint64_t at : {uint64_t(2100), uint64_t(2101)}) {
+        Bench c; c.up(); c.at(1100); late(c, 5); for (uint64_t s = 1250; s <= 2050; s += 50) { c.at(s); late(c, s == 2000 ? 40 : 90); }
+        c.got.clear(); c.at(at); c.t.estop(c.now); CHECK_EQ(c.sps().size(), size_t(1)); CHECK_EQ(check::nth(c.sps(), 0).date, uint32_t(at == 2100 ? at - 5 : at - 40));
+    }
+    // read at 1100, handled at 1150: the time of the reading counts
+    Bench d; d.active(); d.got.clear(); d.at(1100); d.arrives([&] { late(d, 0); }); d.at(1150); d.t.poll(d.now); d.tick(); d.t.disengage(d.now); CHECK_EQ(check::last(d.sps()).date, 1150u);
+    // our clock stood still for 400 ms while the controller's ran (a suspend): older for a moment, never younger
+    Bench e; e.active(); e.at(1100); e.att(); e.lead = -400; e.got.clear(); e.at(1110); e.t.disengage(e.now); CHECK_EQ(check::nth(e.sps(), 0).date, 1110u);
+    e.at(1160); e.att(); e.tick(); CHECK_EQ(check::last(e.sps()).date, 1560u);
+}
+
+TEST(whatever_the_delays_no_date_is_younger_than_its_command) {
+    // reports up to 400 ms late, handled up to 9 ms after they were read, on clocks that wrap somewhere
+    uint32_t x = 1; auto rnd = [&](uint32_t n) { x = x * 1664525u + 1013904223u; return (x >> 8) % n; };
+    int dated = 0;
+    for (int run = 0; run < 60; ++run) {
+        Bench b; b.dates = false; b.lead = 1000 - (1L << 32) + long(rnd(6000)); if (run % 3 == 0) b.lead = long(rnd(1u << 31)); b.active();
+        uint32_t stamp = b.ctl(); uint64_t made = 1020;
+        for (uint64_t s = 1060; s <= 6000; s += 10) {
+            b.at(s); const uint32_t t = b.ctl() - rnd(rnd(4) ? 8 : 400);
+            if (s % 50 == 0) { b.good(GUIDED); b.cmd(0.5f, uint32_t(s)); made = s; }
+            if (rnd(4) == 0 && int32_t(t - stamp) > 0) { stamp = t; b.arrives([&] { b.att(t); }); b.at(s + rnd(10)); }
+            const size_t n = b.sps().size(); b.tick();
+            for (size_t i = n; i < b.sps().size(); ++i) {
+                const Got g = b.sps()[i]; if (!g.date || g.vx == 0) continue;
+                ++dated; CHECK(int32_t(uint32_t(long(made) - b.lead) - g.date) >= 0); CHECK(int32_t(uint32_t(long(made) - b.lead) - g.date) <= 400);
+            }
+        }
+    }
+    CHECK(dated > 3000);
+}
+
+TEST(without_a_report_of_the_last_second_there_is_no_date) {
+    Bench b; b.active(); b.at(1100); b.att(); for (uint64_t s = 1110; s <= 2200; s += 10) { b.at(s); if (s % 50 == 0) { b.hb(GUIDED, true); b.rc(); b.ekf(); b.cmd(0.5f, uint32_t(s)); } b.tick(); }
+    CHECK(b.t.drive() == Drive::ACTIVE); int dated = 0, none = 0;
+    for (auto& g : b.sps()) { if (g.ms <= 2100) CHECK(g.date != 0); if (g.ms > 2100) CHECK_EQ(g.date, 0u); (g.date ? dated : none)++; }
+    CHECK(dated > 10 && none >= 1);
+    // a new connection starts without one, whatever the old one had
+    Bench c; c.active(); c.at(1100); c.att(); c.reopen(); c.got.clear(); c.at(1110); c.tick(); CHECK(!c.sps().empty()); for (auto& g : c.sps()) CHECK_EQ(g.date, 0u);
+    c.at(1200); c.good(GUIDED); c.at(1260); c.tick(); CHECK_EQ(check::last(c.sps()).date, 1260u);
+    // a report that is no number, and one of somebody else, say nothing
+    Bench d; d.up(); d.at(1900); { mav::Attitude a; a.time_boot_ms = 5000; a.roll = NAN; d.rxm(a); uint8_t f[mav::kMaxFrame]; a.roll = 0; const size_t n = mav::encode_msg(2, 1, 0, a, f); d.batch.assign(f, f + n); d.deliver(); }
+    d.at(2010); d.got.clear(); d.t.estop(d.now); CHECK_EQ(check::nth(d.sps(), 0).date, 0u);
+}
+
+TEST(a_controller_that_started_again_has_another_clock) {
+    // back by a little or by a lot: what was known is of the clock before
+    for (uint32_t back : {1u, 500u, 1500u, 3000u}) {
+        Bench b; b.lead = -100000; b.active(); b.at(1100); b.att(); b.at(1150); b.lead += long(back) + 50; b.hb(GUIDED, true); b.att();
+        b.got.clear(); b.at(1160); b.t.estop(b.now); CHECK(!b.sps().empty());
+        for (auto& g : b.sps()) CHECK(g.date == 0 || int32_t(b.ctl() - g.date) >= 0);
+        b.at(1200); b.hb(HOLD, true); b.att(); b.at(1210); b.t.disengage(b.now); b.got.clear(); b.at(1220); b.att(); b.t.set_mode(HOLD, b.now); b.tick();
+        for (auto& g : b.sps()) CHECK(g.date == 0 || int32_t(b.ctl() - g.date) >= 0);
+    }
+}
+
+// ---- 9. a GUIDED that has left can still take effect ----------------------------------------------------------------
+
+TEST(a_guided_that_takes_effect_after_a_takeover_is_undone) {
+    using Act = void (*)(Bench&);
+    const std::vector<std::pair<const char*, Act>> ends = {
+        {"sticks, then MANUAL", [](Bench& b) { b.arrives([&] { b.rc(1800); b.hb(MANUAL, true); }); }},
+        {"MANUAL, then sticks", [](Bench& b) { b.arrives([&] { b.hb(MANUAL, true); b.rc(1800); }); }},
+        {"MANUAL only", [](Bench& b) { b.arrives([&] { b.hb(MANUAL, true); }); }},
+        {"an ACK of something before", [](Bench& b) { b.arrives([&] { b.ack(176); b.rc(1800); b.hb(MANUAL, true); }); }},
+        {"disengage", [](Bench& b) { b.t.disengage(b.now); b.at(1035); b.hb(MANUAL, true); }},
+        {"disarm", [](Bench& b) { b.t.disarm(b.now); b.at(1035); b.hb(MANUAL, true); }},
+        {"set_mode HOLD", [](Bench& b) { b.t.set_mode(HOLD, b.now); b.at(1035); b.hb(MANUAL, true); }},
+        {"e-stop", [](Bench& b) { b.t.estop(b.now); b.at(1035); b.hb(MANUAL, false); CHECK(b.t.estop_confirmed()); }},
+        {"a refused other engage", [](Bench& b) { b.arrives([&] { b.hb(MANUAL, true); }); b.tick(); CHECK(b.t.release(b.now) == Refuse::OK); b.at(1040); b.hb(HOLD, true); b.blocked = true;
+                                                  CHECK(b.t.engage(b.now) == Refuse::OK); b.tick(); b.at(1050); b.hb(MANUAL, true); b.blocked = false; }},
+        {"a new connection", [](Bench& b) { b.reopen(); b.tick(); b.at(1040); b.hb(MANUAL, true); }},
+    };
+    for (auto& [name, end] : ends) {
+        Bench b; b.engaging(); CHECK_EQ(b.cmds(176, float(GUIDED)), 1); b.at(1030); end(b); b.tick(); b.got.clear();
+        b.at(1500); b.hb(GUIDED, true); b.tick();
+        if (b.cmds(176, float(HOLD)) != 1) std::printf("  after '%s'\n", name);
+        CHECK_EQ(b.cmds(176, float(HOLD)), 1); CHECK_EQ(b.moving(), 0);
+        b.at(1600); b.hb(HOLD, true); b.tick(); CHECK_EQ(b.t.health(b.now).stops & 2u, 0u);
+        // done, and it is not looked for without end: a later GUIDED is somebody's choice
+        b.got.clear(); b.at(4700); b.hb(GUIDED, true); b.tick(); CHECK_EQ(b.cmds(176, float(HOLD)), 0);
+    }
+    // one that never left has nothing to undo
+    Bench n; n.up(); n.blocked = true; n.at(1010); CHECK(n.t.engage(n.now) == Refuse::OK); n.tick(); n.at(1020); n.hb(MANUAL, true); n.blocked = false; n.at(1500); n.hb(GUIDED, true); n.tick();
+    CHECK_EQ(n.cmds(176), 0);
+    // nor one that had taken effect: the GUIDED after the person's MANUAL is somebody else's
+    Bench s; s.engaging(); s.at(1030); s.hb(GUIDED, true); s.at(1040); s.hb(MANUAL, true); s.got.clear(); s.at(1500); s.hb(GUIDED, true); s.tick(); CHECK_EQ(s.cmds(176), 0);
+    Bench a; a.active(); a.at(1100); a.hb(MANUAL, true); a.at(1500); a.hb(GUIDED, true); a.tick(); CHECK_EQ(a.cmds(176), 0);
+}
+
+// ---- 10. a forced disarm never reaches a chair that a person has taken meanwhile ----------------------------------------
+
+namespace {
+int forced(const Bench& b) { return b.cmds(400, 21196.0f); }
+int withheld(const Bench& b) { int n = 0; for (auto& e : b.evs) n += e.kind == Ev::ACK_TIMEOUT && e.code == 400 && e.text.find("MANUAL") != std::string::npos; return n; }
+void run(Bench& b, uint64_t end) { for (uint64_t s = b.now + 10; s <= end; s += 10) { b.at(s); b.tick(); } }
+}  // namespace
+
+TEST(a_forced_disarm_is_sent_into_silence_for_10_s_from_the_request) {
+    Bench b; b.active(); b.got.clear(); b.at(1060); b.t.estop(b.now); run(b, 3600000 / 10); CHECK_EQ(forced(b), 11);
+    uint64_t last = 0; for (auto& g : b.got) if (is_disarm(g, true)) last = g.ms;
+    CHECK(last < 1060 + 10000); CHECK_EQ(b.t.health(b.now).stops, 3u); CHECK(b.t.release(b.now) == Refuse::ESTOP);
+    // an hour, and then MANUAL: reported, once, and nothing is sent
+    b.got.clear(); b.at(3600000); b.hb(MANUAL, true); b.tick(); CHECK_EQ(withheld(b), 1); CHECK_EQ(forced(b), 0);
+    for (int i = 0; i < 20; ++i) { run(b, b.now + 500); b.hb(MANUAL, true); }
+    CHECK_EQ(forced(b), 0); CHECK_EQ(withheld(b), 1); CHECK_EQ(b.t.health(b.now).stops & 1u, 1u); CHECK(!b.t.estop_confirmed());
+    // the person has left the chair to the others: now it goes out, and not into the silence after that heartbeat
+    b.at(b.now + 10); b.hb(HOLD, true); CHECK_EQ(forced(b), 1); const uint64_t heard = b.now; run(b, heard + 990); const int n = forced(b); CHECK_EQ(n, 1);
+    run(b, heard + 60000); CHECK_EQ(forced(b), n);
+    b.at(b.now + 10); b.hb(MANUAL, true); CHECK_EQ(withheld(b), 2); CHECK_EQ(forced(b), n);
+    b.at(b.now + 10); b.hb(GUIDED, true); b.tick(); CHECK_EQ(forced(b), n + 1); b.at(b.now + 10); b.hb(HOLD, false); b.tick(); CHECK_EQ(b.t.health(b.now).stops, 0u); CHECK(b.t.estop_confirmed());
+}
+
+TEST(one_that_never_left_waits_for_a_heartbeat_after_10_s) {
+    for (uint64_t open : {uint64_t(11050), uint64_t(11060)}) for (long part : {0L, 9L}) {
+        Bench b; b.active(); b.got.clear(); b.short_left = part; b.at(1060); b.t.estop(b.now); run(b, open - 10); b.short_left = -1; run(b, open);
+        CHECK_EQ(forced(b), open == 11050 ? 1 : 0); if (open == 11060) { run(b, 60000); CHECK_EQ(forced(b), 0); CHECK_EQ(b.t.health(b.now).stops, 3u); }
+        if (open == 11060) { b.got.clear(); b.at(60010); b.hb(GUIDED, true); CHECK(starts(order(b), "FH")); }
+    }
+}
+
+TEST(on_a_new_connection_a_forced_disarm_waits_for_the_first_heartbeat) {
+    auto start = [](Bench& b) { b.active(); b.at(1060); b.t.estop(b.now); b.at(1500); b.reopen(); b.got.clear(); b.at(1510); b.tick(); CHECK_EQ(forced(b), 0); CHECK(starts(order(b), "HZ")); };
+    Bench b; start(b); run(b, 1900); CHECK_EQ(forced(b), 0); b.at(1910); b.hb(GUIDED, true); CHECK_EQ(forced(b), 1);      // it lets it go at once
+    Bench c; start(c); c.at(1910); c.hb(MANUAL, true); run(c, 9000); CHECK_EQ(forced(c), 0); CHECK_EQ(withheld(c), 1); CHECK_EQ(c.t.health(c.now).stops & 1u, 1u);
+    c.at(9010); c.hb(HOLD, true); CHECK_EQ(forced(c), 1);
+    // none comes: not longer than one heartbeat period, for the link may fail in one direction
+    Bench d; start(d); run(d, 2500); CHECK_EQ(forced(d), 0); run(d, 2510); CHECK_EQ(forced(d), 1);
+    run(d, 60000); CHECK(forced(d) <= 10); uint64_t last = 0; for (auto& g : d.got) if (is_disarm(g, true)) last = g.ms; CHECK(last < 11060);
+    // what the old connection said does not let it go
+    Bench e; e.active(); e.at(1060); e.t.estop(e.now); e.at(1490); e.arrives([&] { e.hb(GUIDED, true); }); e.reopen(); e.got.clear(); e.at(1510); e.tick(); CHECK_EQ(forced(e), 0);
+    // asked for on the connection that is there: at once, although nothing has been heard on it
+    Bench f; f.active(); f.at(1060); f.reopen(); f.tick(); f.got.clear(); f.at(1070); f.t.estop(f.now); CHECK(starts(order(f), "FHZ"));
+}
+
+TEST(a_link_that_breaks_every_second_does_not_repeat_a_forced_disarm) {
+    for (int hears : {0, 1, 2}) {                                  // nothing; MANUAL; GUIDED, each just before the link breaks
+        Bench b; b.active(); b.got.clear(); b.at(1060); b.t.estop(b.now); CHECK_EQ(forced(b), 1);          // and again at 1560
+        for (uint64_t s = 1070; s <= 61000; s += 10) {
+            b.at(s); if (s % 1000 == 0) b.reopen();
+            b.tick(); if (hears && s % 1000 == 900) b.hb(hears == 1 ? MANUAL : GUIDED, true);
+        }
+        if (hears < 2) CHECK_EQ(forced(b), 2); else CHECK(forced(b) >= 58 && forced(b) <= 61);    // a chair that nobody drives, once for each heartbeat
+        CHECK_EQ(b.t.health(b.now).stops & 1u, 1u);
+    }
+    // the device is gone for an hour
+    Bench g; g.active(); g.at(1060); g.t.estop(g.now); g.fail = EIO; run(g, 2000); g.at(3600000); g.fail = 0; g.reopen(); g.got.clear(); run(g, 3605000); CHECK_EQ(forced(g), 0);
+    g.at(3605010); g.hb(MANUAL, true); run(g, 3620000); CHECK_EQ(forced(g), 0); CHECK_EQ(withheld(g), 1); g.at(3620010); g.hb(GUIDED, true); CHECK_EQ(forced(g), 1);
+}
+
+TEST(a_new_estop_after_10_s_is_a_new_request) {
+    for (uint64_t again : {uint64_t(11050), uint64_t(11060)}) {
+        Bench b; b.active(); b.at(1060); b.t.estop(b.now); run(b, 5000); b.reopen(); run(b, 5010); b.hb(MANUAL, true); run(b, again - 10); b.got.clear();
+        b.at(again); b.t.estop(b.now); b.tick(); CHECK_EQ(forced(b), again == 11050 ? 0 : 1); CHECK_EQ(b.count(Ev::ESTOP), again == 11050 ? 1 : 2);
+    }
 }
 
 CHECK_MAIN()

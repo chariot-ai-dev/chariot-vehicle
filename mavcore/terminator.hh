@@ -18,6 +18,7 @@
 // and nothing that would move the vehicle is accepted.
 #pragma once
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -97,6 +98,7 @@ struct Config {
     uint32_t stop_slow_ms = 1000;    // a stop without effect: ack_tries times every ack_timeout_ms, then this often
     uint32_t partial_ms = 400;          // the rest of a frame comes within this time (280 bytes at 9600 baud: 292), or it was none
     uint32_t stop_unheard_ms = 10000;   // without a heartbeat, a stop that stands is sent for this long, then not until one comes
+    uint32_t echo_ms = 1000;            // an ATTITUDE read longer ago does not date a setpoint
     uint32_t refused_quiet_ms = 2100;    // after a refused mode request: the controller wants 2 s without one
     uint32_t data_stale_ms = 1500;   // RC and EKF reports older than this are unknown, not "fine"
     float    v_max = 1.0f;           // m/s      (rule 7)
@@ -251,6 +253,7 @@ private:
         // on this connection, and forgotten with it: it has left completely, `tries` times, first at first_ms, last at sent_ms
         uint32_t tries = 0; uint64_t first_ms = 0, sent_ms = 0;
         bool acked = false, shown = false, said = false;                // shown: but not yet together with the others
+        bool moved = false, told = false;     // asked for on an earlier connection; it is known that it is held back
         bool taken = false;                                             // HOLD: a person drives instead; no new connection asks again
     };
     // What dispatch() writes, or has begun to write.
@@ -277,6 +280,8 @@ private:
     Go judge();                        // out_, immediately before every write(), its first one or a later one
     bool wanted() const;               // out_: still right?
     void begun(); void finished(); void refused();
+    uint32_t date(uint64_t made_ms) const;
+    void echo(uint32_t stamp);         // an ATTITUDE: the controller's clock
     template <class M> void build(Frame::What what, const M& m);
     void build_command(Frame::What what, uint16_t cmd, float p1, float p2, uint8_t confirmation);
     void build_setpoint(Frame::What what, float v, float omega, uint64_t made_ms);
@@ -284,6 +289,7 @@ private:
     void require(size_t stop);
     bool stopping() const;
     bool may_send(size_t i) const;     // a stop that stands, its effect not shown, and not into silence for ever
+    bool may_force() const;            // the forced disarm: a person may have taken the chair meanwhile
     bool stop_due() const;
     bool zero_due() const;
     bool zero_wanted() const;
@@ -321,6 +327,9 @@ private:
     struct Mark { uint64_t end, ms; };
     std::vector<Mark> marks_;                     // when the bytes up to `end` were read, for what the parser still holds
     VehicleState vs_;
+    struct Echo { uint32_t ahead; uint64_t read_ms; };       // ahead: the controller's stamp minus our time of the reading
+    std::deque<Echo> echoes_; uint32_t echo_last_ = 0;       // `ahead` falls from the front to the back
+    uint64_t conn_ms_ = 0; bool heard_ = false;              // this connection: since when, and a heartbeat has come on it
     uint64_t now_ = 0;
     uint64_t rx_now_ = 0;                  // when the bytes being parsed were read (<= now_)
     uint64_t last_tick_ms_ = 0; bool ticked_ = false;
@@ -354,7 +363,8 @@ private:
     float out_v_ = 0, out_w_ = 0;      // slewed output
     // the drive state's timers
     uint64_t engage_ms_ = 0, active_ms_ = 0;
-    bool guided_seen_ = false;         // a heartbeat showed GUIDED since the engage
+    bool guided_out_ = false; uint64_t guided_out_ms_ = 0;         // the engage's GUIDED has left
+    bool guided_seen_ = false;         // a heartbeat showed GUIDED since it left
     uint64_t undo_guided_until_ms_ = 0;    // an engage ended with GUIDED unanswered: if it still comes, HOLD
     uint64_t other_mode_ms_ = 0; bool other_mode_asked_ = false;   // HOLD is believed only from a later heartbeat than our own MANUAL / GUIDED
     bool guided_acked_ = false, estop_confirmed_ = false;

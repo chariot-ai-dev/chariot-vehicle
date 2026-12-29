@@ -342,7 +342,7 @@ TEST(with_wrong_parameters_it_shows_and_stops_but_does_not_move) {
 // ---- 9. old and invalid telemetry ------------------------------------------------------------------------------------
 
 TEST(samples_that_are_not_numbers_do_not_count) {
-    Bench b; b.up(); CHECK(b.t.ego(b.now).valid);
+    Bench b; b.dates = false; b.up(); CHECK(b.t.ego(b.now).valid);
     b.at(1200); b.good(HOLD); b.att(1200, NAN); b.pos(1200, INFINITY); b.tick();
     CHECK_EQ(b.t.state().att_ms, uint64_t(1000)); CHECK_EQ(b.t.state().pos_ms, uint64_t(1000));
     b.at(1510); b.good(HOLD); b.tick(); CHECK(!b.t.ego(b.now).valid);          // the good ones are too old by now
@@ -370,7 +370,7 @@ TEST(the_beginning_of_a_frame_does_not_hold_back_the_rest) {
 }
 
 TEST(the_same_sample_again_does_not_get_younger) {
-    Bench b; b.up(); b.at(1200); b.good(HOLD); b.att(1200); b.pos(1200);
+    Bench b; b.dates = false; b.up(); b.at(1200); b.good(HOLD); b.att(1200); b.pos(1200);
     for (uint64_t s = 1300; s <= 1800; s += 100) { b.at(s); b.good(HOLD); b.att(1200); b.pos(1200); b.tick(); }
     CHECK_EQ(b.t.state().att_ms, uint64_t(1200)); CHECK_EQ(b.t.state().pos_ms, uint64_t(1200)); CHECK(!b.t.ego(b.now).valid);
 }
@@ -383,9 +383,9 @@ TEST(lost_frames_are_those_of_the_configured_autopilot) {
 }
 
 TEST(a_late_sample_is_dropped_and_a_wrapped_clock_goes_on) {
-    Bench b; b.up(); b.at(1200); b.good(HOLD); b.att(1200, 0.5f); b.pos(1200, 7); b.att(1150, 0.1f); b.pos(1150, 3); b.tick();
+    Bench b; b.dates = false; b.up(); b.at(1200); b.good(HOLD); b.att(1200, 0.5f); b.pos(1200, 7); b.att(1150, 0.1f); b.pos(1150, 3); b.tick();
     CHECK_NEAR(b.t.state().yaw, 0.5, 1e-6); CHECK_NEAR(b.t.state().n, 7, 1e-6); CHECK(b.t.link() == Link::UP);
-    Bench d; d.at(1000); d.good(HOLD); d.att(0xFFFFFFF0u); d.pos(0xFFFFFFF0u); d.tick(); CHECK(d.t.link() == Link::UP);
+    Bench d; d.dates = false; d.at(1000); d.good(HOLD); d.att(0xFFFFFFF0u); d.pos(0xFFFFFFF0u); d.tick(); CHECK(d.t.link() == Link::UP);
     d.at(1040); d.att(24, 0.3f); d.pos(20, 9); d.tick();
     CHECK(d.t.link() == Link::UP); CHECK(d.t.ego(d.now).valid); CHECK_NEAR(d.t.ego(d.now).y, 9, 1e-6);
 }

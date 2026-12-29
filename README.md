@@ -50,7 +50,7 @@ What the terminator enforces (`mavcore/terminator.hh`, `Config`, holds the value
 6. **Reports the drive depends on.** The operator's sticks moved while we drive or engage: yield and request HOLD. The EKF without a position, or an autopilot in a failsafe (`CONDITION_LOST`), or an RC or EKF report older than 1.5 s, or a stick channel without a value (`DATA_STALE`): driving ends with HOLD, and none of them lets an arm or engage through. Unknown is not "fine". Without any receiver the chair may drive; once one was heard, it must stay, until the connector restarts.
 7. **Limits.** Speed and yaw rate are scaled by one factor, so a clamped command keeps its curve (`CLAMPED`). Their slopes are limited one by one, so while either is still catching up, the curve differs.
 8. **One writer decides at the moment of writing.** Nothing is queued. Callers only change the state; one place (`Terminator::dispatch`) reads the clock, checks deadlines, conditions and the connection, and then picks the next frame: stops, zero, heartbeat, requests, setpoint. It judges again right before every single write (`Terminator::judge`), also of the rest of a half-sent frame, and after an interrupted write, which nothing below it repeats. What has been received meanwhile comes first: it can hold up or cancel motion, an arm or a mode, but never a stop, nor a frame that is in a stop's way. So no setpoint leaves whose command is 300 ms old. A half-sent frame that is no longer right ends with a wrong checksum: motion that ended or expired, a zero older than 100 ms, a request whose conditions are gone, a HOLD that must not go out any more (rule 9). What the kernel or the RPMsg ring has taken cannot be recalled. An accepted request that never left is reported (`WITHDRAWN`).
-9. **A stop is a state, not a message.** There are three: forced disarm, HOLD, disarm. Once required, a stop stands until a heartbeat of the present connection, read after the stop had left, shows its effect; an e-stop needs disarmed and HOLD (or a MANUAL as below) in the same one. It survives a refusal, a lost link and a reopened channel, and nothing weaker or opposite replaces it. It is sent after 0, 0.5 and 1 s and then every second (`ACK_TIMEOUT` once, `MavHealth.stops`, `stop_tries`, `stop_age_ms`). Without a heartbeat it is sent for 10 s at most, since a link can fail in one direction; after that it still stands, and the next heartbeat decides whether it is sent again. The 10 s of a forced disarm begin when it first left on the present connection. Until the effect is shown, arm, engage and every mode but HOLD are refused (`STOPPING`). **A person who takes over answers a HOLD and an ordinary disarm:** if a heartbeat shows MANUAL, which is also what the controller shows while the joystick drives, neither is repeated. Only a MANUAL read after the stop was asked for counts; an older one says how things were before it. A disarm asked for in MANUAL is sent once; if the chair stays armed, `ACK_TIMEOUT` says so. Only the forced disarm of an e-stop goes on: except for that, the person always has the chair. If the mode was MANUAL already when HOLD was asked for, that counts for the HOLD only once the autopilot has accepted one. An e-stop after a confirmed one is a new one. **A new connection inherits nothing else:** no parser residue, unread bytes, evidence that a stop has left, reports, requests or drive state; ESTOP and YIELDED stay latched. An autopilot that booted again counts the same.
+9. **A stop is a state, not a message.** There are three: forced disarm, HOLD, disarm. Once required, a stop stands until a heartbeat of the present connection, read after the stop had left, shows its effect; an e-stop needs disarmed and HOLD (or a MANUAL as below) in the same one. It survives a refusal, a lost link and a reopened channel, and nothing weaker or opposite replaces it. It is sent after 0, 0.5 and 1 s and then every second (`ACK_TIMEOUT` once, `MavHealth.stops`, `stop_tries`, `stop_age_ms`). Without a heartbeat it is sent for 10 s at most, since a link can fail in one direction; after that it still stands, and the next heartbeat decides whether it is sent again. **A forced disarm must not reach a chair that a person has taken since it was asked for.** For 10 s from the request it goes out in every mode. After that, and on every connection that is newer than the request, nothing is sent until a heartbeat of that connection has been read: MANUAL holds it back (`ACK_TIMEOUT`, "forced disarm not sent"), any other mode lets it go, for as long as that heartbeat is less than 1 s old. On a new connection within the 10 s it waits for the first heartbeat 1 s at most, because the link may fail in one direction. An e-stop that is asked for again after the 10 s is a new one. Until the effect is shown, arm, engage and every mode but HOLD are refused (`STOPPING`). **A person who takes over answers a HOLD and an ordinary disarm:** if a heartbeat shows MANUAL, which is also what the controller shows while the joystick drives, neither is repeated. Only a MANUAL read after the stop was asked for counts; an older one says how things were before it. A disarm asked for in MANUAL is sent once; if the chair stays armed, `ACK_TIMEOUT` says so. Only the forced disarm of an e-stop goes on, within the limits above: except for that, the person always has the chair. If the mode was MANUAL already when HOLD was asked for, that counts for the HOLD only once the autopilot has accepted one. An e-stop after a confirmed one is a new one. **A new connection inherits nothing else:** no parser residue, unread bytes, evidence that a stop has left, reports, requests or drive state; ESTOP and YIELDED stay latched. An autopilot that booted again counts the same.
 10. **One feed drives.** `MavDriveCmd` and `AckermannCmd` are both commands. Whichever comes first after an engage drives until the drive ends; the other is refused. If the driving feed sends a current command that cannot be followed (not a number, steered beyond `steer_max`, `path` other than 0), the drive ends with HOLD. Every refused command is counted, and `CMD_REFUSED` tells the reason, at most once a second for each.
 11. **Parameters** are checked at the start. If one is no number or out of range, the connector shows and stops the vehicle, but refuses to arm, to engage and every mode except HOLD (`MAV_REFUSE_CONFIG`, `MavHealth.config_error`). It does not guess what was meant: what it still does, it does with the default values of all parameters.
 12. **Done is what a heartbeat shows.** An acknowledgement names only the command's number, so it may belong to an older one. For a stop it only puts the next try off by up to 1.1 s; one for something that has not left or was read before it left, or that is addressed to others, does not count. After a refused mode request the connector itself refuses an engage or a mode for 2.1 s (`TOO_SOON`), because the controller would start its 2 s again.
@@ -82,39 +82,43 @@ If this computer dies right after a setpoint, these times add up:
 
 | Part | Length |
 |---|---|
-| age of the command when its setpoint is written | below 300 ms |
-| from the last look at the clock to the write | usually well below 1 ms; no limit, the process can be paused there |
-| the channel: driver, RPMsg ring, the controller's input buffer | usually a few ms; no limit if the controller does not read |
-| the controller's own age limit, counted from when it processes the setpoint | 300 ms, checked at 50 Hz: up to 320 ms |
+| from when the command was made until the controller drops it | 300 ms by the controller's clock, wherever the setpoint was held up |
+| the controller's next look at the age | up to 20 ms (50 Hz) |
 | the bridge, and until the brakes hold | to be measured on the chair |
 
-About 620 ms before the bridge and the brakes, 0.6 m at 1 m/s, is therefore the usual worst case and **not a bound**. As long as the controller
-counts from the arrival, there is none: a setpoint that was held up looks new. A bound needs the command's age at the controller.
-If the connector lives and only the commands stop, HOLD goes out at 300 ms.
+So 320 ms before the bridge and the brakes, 0.32 m at 1 m/s, with a controller that obeys the date (next section). If the connector lives and
+only the commands stop, HOLD goes out at 300 ms.
 
-### The date in a setpoint: the rule for the receiver
+**Plain ArduRover ignores the date.** It counts from when it processes the setpoint, and for 3 s. There a setpoint that was held up looks new, so there is
+no bound: the command's 300 ms, whatever the channel holds up, and 3 s add up. A setpoint without a date drives there like any other. The simulator
+suites run on it and prove nothing about the date.
 
-`SET_POSITION_TARGET_LOCAL_NED.time_boot_ms` holds the time at which the **command** was made, not when it was sent: the low 32 bits
-of this computer's monotonic clock in ms. A zero without a command (after an engage, after a stop) is dated now. Plain ArduRover ignores the
-field. `C` is the controller's clock in ms, `T` the date; all differences are signed 32-bit, so the wrap after 49.7 days needs no case of its own.
+### The date in a setpoint
 
-1. **Reference.** Entering GUIDED clears it and drops the setpoint of before. The first dated setpoint sets `R = C - T`.
-2. **Each further one:** `R = min(R + drift, C - T)`, where `drift` is 1 ms per 5 s since the last change of `R`. The smallest difference is the fastest delivery. The allowance lets the reference follow two clocks that run apart by up to 200 ppm (0.7 s in an hour). Without it a long drive would end by itself if the controller's clock is the faster one; if it is the slower one, the minimum follows anyway.
-3. **Age** of a setpoint: `(C - T) - R`. More than 300 ms: drop it.
-4. **Expiry.** In every cycle compute the age of the setpoint **in force** the same way, from its date. More than 300 ms: stop, as today. Dropping late ones alone is not enough: with an expiry counted from the arrival the two 300 ms still add up.
-5. **A date may step back,** by less than 300 ms: a zero is dated now, and the command after it may have been made before. That is no error. The age decides.
-6. **`T` = 0 is undated** (an older connector): the age counts from the processing, as today, and there is no bound. After a dated setpoint in the same engagement, drop it. This connector never sends 0; a clock that reads 0 is sent as 1.
-7. **Reconnect or restart.** The controller sees neither. The connector does not drive on after one: it needs a new engage, and that is step 1. If this computer starts again within an engagement, its clock steps back and every setpoint is too old: a stop, which is right.
+`SET_POSITION_TARGET_LOCAL_NED.time_boot_ms` holds the time at which the **command** was made, not when it was sent, in the **controller's own
+clock** (its `time_boot_ms`). The connector echoes that clock from `ATTITUDE`:
 
-What remains: the delay of the fastest delivery so far is part of `R` and invisible. The zeros that follow every engage, dated now, keep it small.
-A backlog that grows by less than the allowance is not seen either. The bound is then 300 ms, plus this hidden delay, plus one cycle of the controller.
+`T = stamp + (made - received)`
+
+`stamp` is the controller's time in an `ATTITUDE`, `received` when this computer read it, `made` when the command was made, both on this computer's
+monotonic clock. Of the messages read within the last second the one with the largest `stamp - received` counts: it was held up least. All of it is 32-bit
+arithmetic, so the wrap after 49.7 days needs no case of its own.
+
+- **Never younger than the truth.** Every message was stamped before it was read, so a delay on either way makes the command older. What is left is how much the two clocks drift apart within a second, far below the 20 ms the controller allows.
+- **0 is no date:** no `ATTITUDE` within the last second. The controller then refuses the setpoint, and the chair stops by its own 300 ms. A `T` that is exactly 0 is sent as one millisecond older.
+- **A zero without a command** (after an engage, after a stop) is dated now, the same way.
+- **The messages belong to one connection.** A new one starts without any, and so does a controller whose clock steps back: it started again.
+- `hz_attitude` is 25. With 0 no setpoint has a date and the chair does not drive.
+
+The receiver refuses a date of 0, one more than 300 ms old and one more than 20 ms ahead, and in every cycle judges the age of the setpoint **in force** from the
+same date. A date may step back by less than 300 ms: a zero is dated now, and the command after it may have been made before.
 
 ## Behaviours to know
 
 Taken over from the prototype and pinned by the `pinned_*` cases of `mavcore/terminator_test.cc`. They say what the
 connector does, not what it should do. Whoever changes one changes its case in the same commit.
 
-1. **An e-stop acts in every mode, MANUAL included.** It sends a forced disarm (`MAV_CMD_COMPONENT_ARM_DISARM`, magic 21196) and HOLD until a heartbeat shows the vehicle disarmed and stopped (rule 9). A passenger who goes back to MANUAL keeps the mode, but is disarmed.
+1. **An e-stop acts in every mode, MANUAL included.** It sends a forced disarm (`MAV_CMD_COMPONENT_ARM_DISARM`, magic 21196) and HOLD until a heartbeat shows the vehicle disarmed and stopped (rule 9). A passenger who goes back to MANUAL within 10 s keeps the mode, but is disarmed. After 10 s, or on a new connection, the chair is not disarmed under a person in MANUAL; the e-stop still stands, and acts when the mode is another one.
 2. **Disarm and SET_MODE (HOLD, GUIDED, MANUAL) are accepted while the passenger drives in MANUAL.** Disarm needs only a link that is not DOWN; a mode needs the link UP and the connector itself not driving. `arm` and `engage` do ask for HOLD.
 3. **A stick yield requests HOLD itself,** until a heartbeat shows that GUIDED has ended. The connector learns the mode from the 1 Hz heartbeat, so a passenger who takes over with the stick and the mode switch at once can be put back from MANUAL into HOLD.
 4. **A link that goes stale while driving** gets HOLD at once and then for at most 10 s after the last heartbeat, also when it is DOWN. If the connector was not driving, it sends nothing.
@@ -125,7 +129,7 @@ connector does, not what it should do. Whoever changes one changes its case in t
 - **Stopping, updating or restarting the connector while it drives sets the brakes.** Somebody has to be at the chair to release them, with the radio's release switch or at the joystick. Do it at a standstill, not engaged. The same holds for a restart of this computer.
 - **After any stop:** use the release switch, then engage within 30 s (`RELEASE_NEEDED`). After a refused engage wait 2 s.
 - **There is no planned wait.** The chair never crosses a road by itself. The controller parks a GUIDED that stands at zero speed for more than 5 s; the connector then sees HOLD and yields, and going on takes a person's release and a new engage.
-- **`MavHealth.stops` not 0** for longer than a few seconds: the autopilot has not shown the stop. Without a heartbeat nothing more is sent after 10 s. Look at the chair, not at the screen.
+- **`MavHealth.stops` not 0** for longer than a few seconds: the autopilot has not shown the stop. Without a heartbeat nothing more is sent after 10 s, nor a forced disarm to a chair in MANUAL. Look at the chair, not at the screen.
 - **RC overrides** (`mavcli_bench`) move only a plain ArduRover, so the simulator. The chair's controller takes no motion from them.
 
 ### What arms, engages or releases

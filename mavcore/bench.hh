@@ -107,14 +107,17 @@ struct Bench {
         mav::RcChannels r; r.chancount = 8; r.chan1_raw = steer; r.chan2_raw = 1500; r.chan3_raw = thr; r.chan4_raw = 1500; rxm(r);
     }
     void ekf(uint16_t flags = 0x33F) { mav::EkfStatusReport k; k.flags = flags; rxm(k); }
-    void att() { att(uint32_t(now)); }
+    bool dates = true;                           // good() brings an ATTITUDE, too, which dates the setpoints
+    long lead = 0;                               // the controller's clock is this much behind ours
+    uint32_t ctl() const { return uint32_t(long(now) - lead); }
+    void att() { att(ctl()); }
     void att(uint32_t boot, float yaw = 0) { mav::Attitude a; a.time_boot_ms = boot; a.yaw = yaw; rxm(a); }
-    void pos() { pos(uint32_t(now)); }
+    void pos() { pos(ctl()); }
     void pos(uint32_t boot, float north = 1) { mav::LocalPositionNed p; p.time_boot_ms = boot; p.x = north; rxm(p); }
     void ack(uint16_t cmd, uint8_t result = 0, uint8_t sys = 1, uint8_t comp = 191) {
         mav::CommandAck a; a.command = cmd; a.result = result; a.target_system = sys; a.target_component = comp; rxm(a);
     }
-    void good(uint32_t mode, bool armed = true) { hb(mode, armed); rc(); ekf(); }
+    void good(uint32_t mode, bool armed = true) { hb(mode, armed); rc(); ekf(); if (dates) att(); }
     void tick() { c.service(t, true); }
     void at(uint64_t ms) { now = ms; }
     CmdRefuse cmd(float v, uint32_t s) { return t.set_cmd(TwistCmd{v, 0, now, s}, now); }
