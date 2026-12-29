@@ -358,7 +358,11 @@ void Terminator::stop_evidence() {
         // HOLD is answered, left or not. Was the mode MANUAL when it was asked for, only an accepted HOLD in between
         // tells a person's new choice from a HOLD that got lost.
         if (i == kHold && s.want && vs_.mode == MANUAL && (s.from != MANUAL || s.acked)) return true;
+        // The same for an ordinary disarm. Asked for in MANUAL it is sent, once: the person who drives keeps the chair.
+        // Only a forced one goes on.
+        if (i == kDisarm && s.want && vs_.mode == MANUAL && s.from != MANUAL) return true;
         if (!s.want || !s.sent || rx_now_ <= s.sent_ms) return false;
+        if (i == kDisarm && vs_.mode == MANUAL) return true;
         if (i != kHold) return !vs_.armed;
         // A HOLD that is to end GUIDED is also done if the mode is a third one: someone else chose it, and another
         // HOLD would take it from him.
@@ -368,8 +372,12 @@ void Terminator::stop_evidence() {
     for (size_t i = 0; i < kStops; ++i) {
         Stop& s = stops_[i];
         const bool here = shown(i);
+        if (here && i == kDisarm && vs_.armed) {                        // the operator must know that it did not happen
+            ++ack_timeouts_;
+            emit(Ev::ACK_TIMEOUT, kCmdArm, int32_t(s.tries), "still armed: a person drives in MANUAL");
+        }
         if (here && (!estop || both)) { s = Stop{}; continue; }
-        if (i == kHold && s.from == MANUAL) s.from = vs_.mode;
+        if (i != kForce && s.from == MANUAL) s.from = vs_.mode;
         s.shown = here; s.taken = here && i == kHold && vs_.mode == MANUAL;     // an e-stop: both, in one heartbeat
         if (!here && s.acked) { s.acked = false; s.due = now_; }        // that ACK was another command's
     }
@@ -899,7 +907,7 @@ Refuse Terminator::disarm(uint64_t now) {
     if (driving(drive_)) end_drive(Drive::IDLE, true);                 // HOLD too: the autopilot may refuse the disarm
     else purge_drive_requests();
     if (link_ == Link::DOWN) r = Refuse::LINK;
-    else require(kDisarm);
+    else if (!stops_[kDisarm].want) { require(kDisarm); stops_[kDisarm].from = vs_.mode; }
     leave();
     return r;
 }

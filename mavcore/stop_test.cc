@@ -577,6 +577,29 @@ TEST(a_person_in_manual_answers_a_hold_but_no_forced_disarm) {
     b.at(4200); b.hb(MANUAL, false); CHECK(b.t.estop_confirmed());
 }
 
+TEST(a_person_in_manual_answers_an_ordinary_disarm) {
+    auto manual = [](Bench& b, uint64_t end) { for (uint64_t s = b.now + 10; s <= end; s += 10) { b.at(s); if (s % 50 == 0) b.good(MANUAL); b.tick(); } };
+    for (int answer : {-1, 0, 4}) {                                // lost, accepted (and armed again), refused
+        Bench b; b.up(); b.at(1100); b.hb(MANUAL, true); b.tick(); b.got.clear(); b.evs.clear();
+        b.at(1110); CHECK(b.t.disarm(b.now) == Refuse::OK); b.tick(); if (answer >= 0) { b.at(1120); b.ack(400, uint8_t(answer)); }
+        manual(b, 6000);
+        CHECK_EQ(b.cmds(400, 0), 1); CHECK_EQ(b.t.health(b.now).stops, 0u);
+        int said = 0; for (auto& e : b.evs) said += e.kind == Ev::ACK_TIMEOUT && e.code == 400; CHECK_EQ(said, 1);
+    }
+    // asked for in GUIDED, and the passenger takes over: nothing more, or nothing at all if it has not left yet
+    for (bool blocked : {false, true}) {
+        Bench b; b.active(); b.got.clear(); b.blocked = blocked; b.at(1060); b.t.disarm(b.now); b.at(1100); b.hb(MANUAL, true); b.tick(); b.blocked = false;
+        manual(b, 6000); CHECK_EQ(b.cmds(400, 0), blocked ? 0 : 1); CHECK_EQ(b.cmds(176), blocked ? 0 : 1); CHECK_EQ(b.t.health(b.now).stops, 0u);
+    }
+    // asked for in MANUAL while the channel is full: a report of before it left is no answer, so it does leave
+    Bench c; c.up(); c.at(1100); c.hb(MANUAL, true); c.tick(); c.got.clear(); c.blocked = true; c.at(1110); c.t.disarm(c.now); manual(c, 1400);
+    CHECK_EQ(c.t.health(c.now).stops, 4u); c.blocked = false; manual(c, 6000); CHECK_EQ(c.cmds(400, 0), 1);
+    // done: no complaint. And in any other mode it goes on
+    Bench d; d.up(); d.at(1010); d.t.disarm(d.now); d.at(1100); d.hb(MANUAL, false); CHECK_EQ(d.t.health(d.now).stops, 0u); CHECK_EQ(d.count(Ev::ACK_TIMEOUT), 0);
+    Bench e; e.up(); e.got.clear(); e.at(1010); e.t.disarm(e.now); for (uint64_t s = 1020; s <= 4000; s += 10) { e.at(s); if (s % 50 == 0) e.good(HOLD); e.tick(); }
+    CHECK(e.cmds(400, 0) >= 4);
+}
+
 TEST(a_hold_asked_for_in_manual_is_not_answered_by_that_manual) {
     auto ask = [](Bench& b) { b.up(); b.at(1100); b.hb(MANUAL, true); b.tick(); b.got.clear(); b.at(1110); CHECK(b.t.set_mode(HOLD, b.now) == Refuse::OK); b.tick(); };
     Bench b; ask(b);                                               // lost: asked again

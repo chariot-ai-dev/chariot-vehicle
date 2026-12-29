@@ -244,7 +244,7 @@ private:
     enum : size_t { kForce, kHold, kDisarm, kStops };
     struct Stop {
         bool want = false, strict = false;    // strict: HOLD itself; else any mode that somebody else has chosen since
-        uint32_t from = 0;                    // HOLD: the mode it is to leave
+        uint32_t from = 0;                    // HOLD and disarm: the mode when it was asked for
         uint64_t since = 0, due = 0, left_ms = 0;                       // left_ms: when it left for the first time
         bool sent = false; uint64_t sent_ms = 0;                        // it has left completely, last at sent_ms
         uint32_t tries = 0; uint64_t first_ms = 0;                      // on this connection
