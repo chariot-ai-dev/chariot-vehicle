@@ -95,6 +95,7 @@ struct Config {
     uint32_t ack_timeout_ms = 500;
     uint8_t  ack_tries = 3;          // stream requests; arm / GUIDED / MANUAL are sent ONCE
     uint32_t stop_slow_ms = 1000;    // a stop without effect: ack_tries times every ack_timeout_ms, then this often
+    uint32_t partial_ms = 400;          // the rest of a frame comes within this time (280 bytes at 9600 baud: 292), or it was none
     uint32_t stop_unheard_ms = 10000;   // without a heartbeat, a stop that stands is sent for this long, then not until one comes
     uint32_t refused_quiet_ms = 2100;    // after a refused mode request: the controller wants 2 s without one
     uint32_t data_stale_ms = 1500;   // RC and EKF reports older than this are unknown, not "fine"
@@ -259,6 +260,8 @@ private:
     struct Stream { uint32_t id; float hz; uint64_t rx_ms; uint64_t req_ms; bool seen; bool requested; uint8_t asks; };
 
     void enter(uint64_t now);
+    void parse(const uint8_t* data, size_t n);      // n = 0: gives the first byte that waits up
+    void check_partial();
     void leave();
     uint64_t age(uint64_t t) const { return now_ >= t ? now_ - t : 0; }
     void step();
@@ -309,6 +312,8 @@ private:
 
     std::string config_error_; Config cfg_; std::unique_ptr<Channel> own_ch_; Channel* ch_; EventFn ev_;
     mav::Parser parser_;
+    struct Mark { uint64_t end, ms; };
+    std::vector<Mark> marks_;                     // when the bytes up to `end` were read, for what the parser still holds
     VehicleState vs_;
     uint64_t now_ = 0;
     uint64_t rx_now_ = 0;                  // when the bytes being parsed were read (<= now_)

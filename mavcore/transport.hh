@@ -5,7 +5,7 @@
 // message (<= 496 B: several frames, or part of one), a write() of more than 496 B fails, the speed is
 // meaningless and termios may be refused. So: ONE frame per write() (frames are <= 280 B), a frame the
 // kernel refuses is dropped (never the link), termios is best effort and restored on close, and a 0-byte
-// read is "nothing yet", never an end.
+// read is "nothing yet"; it is the end only if poll() reports a hangup, too.
 //   tcp:host:port                  a TCP client (ArduPilot SITL's serial ports)
 //   udp:port                       listen on a UDP port; the first sender is the peer until reopened
 //   udpout:host:port               send to a UDP peer
@@ -38,8 +38,13 @@ public:
     Transport(const Transport&) = delete;
     Transport& operator=(const Transport&) = delete;
 
+    // open(), read() and close() belong to the reader thread, and only they give a descriptor back to the kernel. A
+    // writer that finds the device gone ends the connection and leaves the descriptor to the reader: closed under a
+    // read() that is just beginning, its number could be another file's by then.
+    // `serial:` with a baud rate is a real port: if it does not take the settings, it does not open.
     bool open(const std::string& endpoint, std::string* err = nullptr);
     void close();
+    void cancel() { cancel_ = true; }                // any thread: a TCP connect that is waiting ends, and later ones
     bool is_open() const { return fd_.load() >= 0; }
     int  fd() const { return fd_.load(); }
     // Bytes read (> 0), 0 on timeout, -1 on error or end of stream (the transport is closed).
@@ -69,6 +74,7 @@ public:
 private:
     bool opened(int fd);
     void close_locked();
+    void broken();                                   // the writer: no connection any more, the descriptor waits in dead_
     Put put_locked(const uint8_t* buf, size_t n);
     Put resume_locked();
     void flush_locked();
@@ -85,6 +91,8 @@ private:
     IoFn rd_, wr_;
     std::mutex wmu_;                 // everything that writes, and close()
     std::atomic<int> fd_{-1};
+    int dead_ = -1;                  // under wmu_
+    std::atomic<bool> cancel_{false};
     bool udp_ = false, have_peer_ = false, serial_ = false, lock_peer_ = false;
     std::atomic<uint64_t> drops_{0};
     sockaddr_in peer_{};

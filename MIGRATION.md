@@ -77,3 +77,19 @@ Needs chariot-contracts with `MavState.samples` and `AckermannCmd.ts_ms`. The te
 | `mavcli` could arm, disarm, set modes and parameters, and e-stop. Its `estop` sent nothing if the last heartbeat showed HOLD and disarmed | `mavcli` only reads, as system 254; the rest is in `mavcli_service` and `mavcli_bench`. `estop` is sent at least once | No second path beside the connector | `//cli:builds_test` (was `rc_override_test`) |
 
 Cases that changed: `pinned_stale_data_is_refusal_eleven` also fixes 12 to 14 and the new events. `commands_are_clamped` is now `commands_are_clamped_and_keep_their_curvature`; `old_and_repeated_sequence_numbers_are_dropped` is now `old_and_repeated_commands_are_dropped`; `sequence_numbers_restart_wrap_and_two_feeds` is now `a_restarted_or_wrapped_publisher_drives_on`, because the date orders the commands and the feeds no longer alternate.
+
+### 2026-12-29: the byte channel
+
+Rule 14. The cases are in `mavcore/transport_test.cc`, `mavproto/frame_test.cc`, `mavcore/input_test.cc` and `src/impl/node_test.cc`.
+
+| Before | Now | Reason | Tests |
+|---|---|---|---|
+| A terminal that had hung up stayed open and was read in a busy loop | Closed after its last bytes. One that is readable without data is read every 5 ms | The link looked quiet instead of gone | `a_terminal_that_hung_up_is_closed_after_its_last_bytes`, `the_last_bytes_before_a_hangup_are_read`, `a_terminal_that_is_readable_without_data_is_no_busy_loop` |
+| A closed device was reopened at once, again and again if it failed | At most once a second | The same | `a_device_that_fails_again_and_again_is_opened_once_a_second` |
+| Errors of the serial settings were ignored | With a baud rate the port must take them | A wrong speed looks like a silent autopilot | `a_serial_port_with_a_baud_rate_must_take_its_settings` |
+| The writer closed the descriptor under the reader; the first UDP peer was stored without the lock | Only the reader's thread closes; the peer is stored under the lock | The number could have been another file's | `a_writer_that_finds_the_device_gone_leaves_the_descriptor_to_the_reader`, `reader_and_writer_share_a_dying_device`, `the_first_udp_peer_and_a_writer_at_once` |
+| A TCP connect held up the end of the process for up to 2 s | It is cancelled. A host *name* is still looked up without a limit: use an address | The end must not wait | `a_connect_that_waits_can_be_cancelled` |
+| The beginning of a frame waited for its rest without limit and held back what followed | Given up after 400 ms; the frames behind it are dated when they were read | A takeover behind it was seen late | `the_beginning_of_a_frame_does_not_hold_back_the_rest`, `a_frame_that_never_ends_can_be_given_up` |
+| A MAVLink 2 frame with an empty payload was taken | It is none | MAVLink never cuts the first byte | `an_empty_payload_is_no_mavlink_2_frame` |
+| `seq_gaps` followed the first sender heard; a repeated number counted as 255 lost | The autopilot's sequence; repeats, late numbers and restarts are counted apart | The number was no measure of the link | `sequence_gaps_counted`, `the_sequence_is_the_expected_sources` |
+| The same sample again made position and attitude fresh | It does not | An arrival is no new measurement | `the_same_sample_again_does_not_get_younger` |

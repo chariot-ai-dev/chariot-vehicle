@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
@@ -239,6 +240,18 @@ TEST(the_end_of_the_process_stops_the_chair) {
         Rover r(ep); r.mode = 0; Process p; CHECK(p.until(2, 0, 3000));
         const uint64_t t0 = steady_ms(); p.stop(); ms(50);
         CHECK_EQ(r.holds(t0), 0); CHECK_EQ(r.mode.load(), 0u);
+    });
+}
+
+TEST(a_device_that_fails_again_and_again_is_opened_once_a_second) {
+    child("", [](const std::string& ep) {
+        auto& hub = MavHub::instance(); std::atomic<bool> bad{false};
+        hub.link.transport.set_io_for_test([&](int fd, void* b, size_t n) -> long { if (bad) { errno = EIO; return -1; } return ::read(fd, b, n); }, nullptr);
+        Rover r(ep); Process p; p.active(r); const auto n0 = hub.reopens.load();
+        bad = true; ms(2500); bad = false;
+        const auto n = hub.reopens.load() - n0; CHECK(n >= 2 && n <= 4);
+        CHECK(p.until(2, 0, 4000)); CHECK_EQ(r.mode.load(), uint32_t(HOLD));       // and it comes back, stopped
+        p.stop();
     });
 }
 

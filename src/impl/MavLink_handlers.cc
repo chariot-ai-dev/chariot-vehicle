@@ -1,5 +1,5 @@
 // MavLink: the byte channel's thread. Opens MavCtrl's `endpoint`, reads, deposits the bytes for MavCtrl
-// and wakes it; reopens the device 1 s after an error. It never writes and never speaks Theia.
+// and wakes it; opens the device at most once a second. It never writes and never speaks Theia.
 #include "lib/MavLink.hh"
 
 #include <chrono>
@@ -24,14 +24,18 @@ void MavLink::do_loop() {
     std::fprintf(stderr, "[%s] endpoint %s\n", kNodeName, endpoint.c_str());
     uint8_t buf[4096];
     bool was_open = false, said = false;
+    uint64_t opened = 0;
+    auto wait = [&](uint64_t until) { while (!stop_requested() && steady_ms() < until) std::this_thread::sleep_for(std::chrono::milliseconds(20)); };
     uint64_t conn = 0;                    // which connection the bytes come from; only this thread opens one
     while (!stop_requested()) {
         if (!hub.link.transport.is_open()) {
             if (was_open) { std::fprintf(stderr, "[%s] %s closed\n", kNodeName, endpoint.c_str()); was_open = false; }
+            if (opened) wait(opened + 1000);      // a device that opens and hangs up at once is no busy loop
+            if (stop_requested()) break;
+            opened = steady_ms();
             std::string err;
             if (!hub.link.transport.open(endpoint, &err)) {
                 if (!said) { std::fprintf(stderr, "[%s] cannot open: %s (retrying every second)\n", kNodeName, err.c_str()); said = true; }
-                for (int i = 0; i < 10 && !stop_requested(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 continue;
             }
             conn = hub.link.transport.connection();
@@ -62,6 +66,7 @@ void MavLink::do_loop() {
 // stopped while the channel is still open; then the tick that is still scheduled goes, since MavCtrl goes next.
 void MavLink::do_stop() {
     auto& hub = MavHub::instance();
+    hub.link.transport.cancel();
     MavCtrl* emitter = nullptr;
     {
         std::lock_guard<std::mutex> one(hub.term_mu);

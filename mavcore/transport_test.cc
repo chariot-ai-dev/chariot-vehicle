@@ -8,6 +8,7 @@
 
 #include <poll.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <thread>
@@ -285,7 +286,8 @@ TEST(put_says_what_became_of_a_frame) {
     Pty p; int e = EMSGSIZE; p.t.set_io_for_test(nullptr, [&](int, void*, size_t) -> long { errno = e; return -1; });
     CHECK(p.put(1) == Put::REFUSED); CHECK_EQ(p.t.refused(), uint64_t(1)); CHECK(p.t.is_open());
     e = EIO; CHECK(p.put(1) == Put::GONE); CHECK(!p.t.is_open());
-    Transport u; CHECK(u.open("udp:" + std::to_string(free_udp_port()))); uint8_t f[4] = {};
+    Transport u; for (int k = 0; k < 20 && !u.is_open(); ++k) u.open("udp:" + std::to_string(free_udp_port()));
+    CHECK(u.is_open()); uint8_t f[4] = {};
     CHECK(u.put(u.connection(), f, 4) == Put::REFUSED);                // nobody to send it to
 }
 
@@ -311,6 +313,80 @@ TEST(trace_sees_every_read_and_write) {
     for (int i = 0; i < 20 && rd == 0; ++i) t.read(b, sizeof b, 20);
     CHECK_EQ(wr, 1); CHECK(rd >= 1);
     ::close(m); ::close(sl);
+}
+
+// ---- the end of a device, and two threads ------------------------------------------------------------------
+
+TEST(a_terminal_that_hung_up_is_closed_after_its_last_bytes) {
+    int m, sl; char name[128]; CHECK(openpty(&m, &sl, name, nullptr, nullptr) == 0);
+    Transport t; CHECK(t.open(std::string("serial:") + name)); uint8_t b[64];
+    CHECK_EQ(t.read(b, sizeof b, 5), 0); CHECK(t.is_open());               // quiet is not gone
+    CHECK_EQ(long(::write(m, "last", 4)), 4L); ::close(m); ::close(sl);
+    int n = 0, calls = 0; for (; t.is_open() && calls < 100; ++calls) { const int k = t.read(b, sizeof b, 5); if (k > 0) n += k; }
+    CHECK(!t.is_open()); CHECK(calls < 10); CHECK(n == 4 || n == 0);       // the kernel may drop them, we do not
+    CHECK(t.connection() == 0);
+}
+
+TEST(the_last_bytes_before_a_hangup_are_read) {
+    int m, sl; char name[128]; CHECK(openpty(&m, &sl, name, nullptr, nullptr) == 0);
+    Transport t; CHECK(t.open(std::string("serial:") + name)); int left = 3;
+    t.set_io_for_test([&](int, void*, size_t) -> long { return left > 0 ? left-- : 0; }, nullptr);
+    ::close(m); ::close(sl); uint8_t b[64];
+    CHECK_EQ(t.read(b, 64, 5), 3); CHECK_EQ(t.read(b, 64, 5), 2); CHECK_EQ(t.read(b, 64, 5), 1); CHECK_EQ(t.read(b, 64, 5), -1); CHECK(!t.is_open());
+}
+
+TEST(a_terminal_that_is_readable_without_data_is_no_busy_loop) {
+    int m, sl; char name[128]; CHECK(openpty(&m, &sl, name, nullptr, nullptr) == 0);
+    Transport t; CHECK(t.open(std::string("serial:") + name)); CHECK(::write(m, "x", 1) == 1);
+    t.set_io_for_test([](int, void*, size_t) { return 0L; }, nullptr);     // the byte stays: poll() returns at once
+    const auto t0 = std::chrono::steady_clock::now(); uint8_t b[8]; int n = 0;
+    while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(200)) { CHECK_EQ(t.read(b, 8, 20), 0); ++n; }
+    CHECK(n <= 41); CHECK(t.is_open());
+    ::close(m); ::close(sl);
+}
+
+TEST(a_serial_port_with_a_baud_rate_must_take_its_settings) {
+    Transport t; std::string e;
+    CHECK(!t.open("serial:/dev/null:115200", &e)); CHECK(e.find("settings") != std::string::npos); CHECK(!t.is_open());
+    CHECK(t.open("serial:/dev/null", &e));                                 // an RPMsg terminal may refuse them
+}
+
+TEST(a_writer_that_finds_the_device_gone_leaves_the_descriptor_to_the_reader) {
+    Pty p; const int fd = p.t.fd(); p.t.set_io_for_test(nullptr, [](int, void*, size_t) -> long { errno = EIO; return -1; });
+    CHECK(p.put(1) == Put::GONE); CHECK(!p.t.is_open()); CHECK_EQ(p.t.connection(), uint64_t(0));
+    CHECK(fcntl(fd, F_GETFD) != -1);                                       // the number is not free yet for another file
+    uint8_t b[8]; CHECK_EQ(p.t.read(b, 8, 5), -1); CHECK_EQ(fcntl(fd, F_GETFD), -1);
+    // open() and close() give it back, too
+    CHECK(p.t.open(std::string("serial:") + p.name)); const int g = p.t.fd(); CHECK(p.put(1) == Put::GONE); p.t.close(); CHECK_EQ(fcntl(g, F_GETFD), -1);
+}
+
+TEST(reader_and_writer_share_a_dying_device) {                             // for the thread sanitizer
+    int m, sl; char name[128]; CHECK(openpty(&m, &sl, name, nullptr, nullptr) == 0);
+    Transport t; std::atomic<bool> stop{false}; std::atomic<int> n{0};
+    t.set_io_for_test(nullptr, [&](int, void*, size_t k) -> long { if (++n % 7 == 0) { errno = EIO; return -1; } return long(k); });
+    CHECK(t.open(std::string("serial:") + name));
+    std::thread w([&] { const uint8_t f[20] = {}; while (!stop) t.put(t.connection(), f, 20); });
+    uint8_t b[64]; for (int i = 0; i < 300; ++i) if (t.read(b, 64, 1) < 0) CHECK(t.open(std::string("serial:") + name));
+    stop = true; w.join(); ::close(m); ::close(sl);
+}
+
+TEST(the_first_udp_peer_and_a_writer_at_once) {                            // for the thread sanitizer
+    for (int i = 0; i < 20; ++i) {
+        Transport t, peer; int port = 0;
+        for (int k = 0; k < 20 && !t.is_open(); ++k) t.open("udp:" + std::to_string(port = free_udp_port()));      // another process may take it first
+        CHECK(t.is_open()); CHECK(peer.open("udpout:127.0.0.1:" + std::to_string(port)));
+        const uint8_t f[20] = {1}; std::atomic<bool> got{false};
+        std::thread w([&] { for (int k = 0; k < 2000 && !got; ++k) { got = t.put(t.connection(), f, 20) == Put::DONE; std::this_thread::sleep_for(std::chrono::microseconds(100)); } });
+        peer.write(f, 20); uint8_t b[64]; int r = 0; for (int k = 0; k < 100 && r <= 0; ++k) r = t.read(b, 64, 5);
+        w.join(); CHECK_EQ(r, 20); CHECK(got);
+    }
+}
+
+TEST(a_connect_that_waits_can_be_cancelled) {
+    Transport t; std::string e;
+    std::thread c([&] { std::this_thread::sleep_for(std::chrono::milliseconds(100)); t.cancel(); });
+    const auto t0 = std::chrono::steady_clock::now(); CHECK(!t.open("tcp:192.0.2.1:5760", &e)); c.join();
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(600));
 }
 
 CHECK_MAIN()

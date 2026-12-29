@@ -67,7 +67,11 @@ struct ParserStats {
     uint64_t unknown = 0;       // good frames of dialect messages outside the subset (not decoded)
     uint64_t crc_errors = 0;    // a known id with a bad checksum or length (noise usually starts here)
     uint64_t dropped_bytes = 0; // bytes skipped while searching for a frame start
-    uint64_t seq_gaps = 0;      // frames lost from the first source seen (sysid, compid), unknown ones included
+    // The sequence of one source (sysid, compid; expect(), else the first one seen), unknown messages included:
+    uint64_t seq_gaps = 0;      // frames lost
+    uint64_t seq_repeats = 0;   // the same number again
+    uint64_t seq_late = 0;      // a number of before
+    uint64_t seq_restarts = 0;  // two in a row of before: the source counts anew
 };
 
 class Parser {
@@ -92,7 +96,8 @@ public:
             // judge the header before waiting for the body: a false start never holds the stream up
             const uint32_t id = v2 ? (p[7] | (p[8] << 8) | (uint32_t(p[9]) << 16)) : p[5];
             const FrameInfo* info = lookup_frame(id);
-            if (!info || len > info->len || (!v2 && len != info->min_len)) { ++i; ++st_.dropped_bytes; continue; }
+            // (MAVLink 2 cuts trailing zeros, but never the first byte)
+            if (!info || len > info->len || (v2 && len == 0) || (!v2 && len != info->min_len)) { ++i; ++st_.dropped_bytes; continue; }
             if (left < total) break;
             Frame f;
             f.v2 = v2; f.len = len;
@@ -109,26 +114,52 @@ public:
             track_seq(f);
             ++st_.frames;
             i += total;
+            end_ = base_ + i;
             on_frame(static_cast<const Frame&>(f));
         }
         buf_.erase(buf_.begin(), buf_.begin() + static_cast<std::ptrdiff_t>(i));
+        base_ += i;
     }
+    // What waits at the end of the input for the rest of its frame. A header that is plausible but false, or whose
+    // rest was lost, would hold back the good frames behind it: the caller knows the time, and gives it up.
+    size_t pending() const { return buf_.size(); }
+    template <class F>
+    void give_up(F&& on_frame) {        // the first byte of it was no frame start: look on behind it
+        if (buf_.empty()) return;
+        buf_.erase(buf_.begin()); ++base_; ++st_.dropped_bytes;
+        feed(nullptr, 0, on_frame);
+    }
+    uint64_t head() const { return base_; }              // where pending() begins, in bytes since the beginning
+    uint64_t frame_end() const { return end_; }          // in on_frame: where this frame ended
     const ParserStats& stats() const { return st_; }
     // A new connection: a half-received frame and the sequence count are the old one's. The counters stay.
-    void reset() { buf_.clear(); have_src_ = false; }
+    void reset() { base_ += buf_.size(); buf_.clear(); have_last_ = behind_ = false; have_src_ = expected_; }
+    void expect(uint8_t sysid, uint8_t compid) { src_ = static_cast<uint16_t>((sysid << 8) | compid); have_src_ = expected_ = true; }
 
 private:
     void track_seq(const Frame& f) {
         const uint16_t src = static_cast<uint16_t>((f.sysid << 8) | f.compid);
         if (!have_src_) { have_src_ = true; src_ = src; }
-        else if (src == src_) st_.seq_gaps += static_cast<uint8_t>(f.seq - last_seq_ - 1);
-        if (src == src_) last_seq_ = f.seq;
+        if (src != src_) return;
+        const uint8_t before = last_seq_;
+        const int8_t step = static_cast<int8_t>(f.seq - before);
+        if (!have_last_ || step > 0) {
+            if (have_last_) st_.seq_gaps += static_cast<uint64_t>(step - 1);
+            have_last_ = true; behind_ = false; last_seq_ = f.seq;
+        } else if (step == 0) {
+            ++st_.seq_repeats;
+        } else if (behind_ && f.seq == static_cast<uint8_t>(behind_seq_ + 1)) {
+            ++st_.seq_restarts; behind_ = false; last_seq_ = f.seq;     // or more than 127 lost: not to be told apart
+        } else {
+            ++st_.seq_late; behind_ = true; behind_seq_ = f.seq;
+        }
     }
     std::vector<uint8_t> buf_;
     ParserStats st_;
-    bool have_src_ = false;
+    uint64_t base_ = 0, end_ = 0;
+    bool have_src_ = false, expected_ = false, have_last_ = false, behind_ = false;
     uint16_t src_ = 0;
-    uint8_t last_seq_ = 0;
+    uint8_t last_seq_ = 0, behind_seq_ = 0;
 };
 
 }  // namespace mav

@@ -224,9 +224,36 @@ TEST(unknown_incompat_flag_dropped) {
 }
 
 TEST(sequence_gaps_counted) {
-    Parser p; Heartbeat h; h.type = 10;
-    for (uint8_t s : {0, 1, 2, 5, 6, 250}) { auto b = enc(h, 1, 1, s); p.feed(b.data(), b.size(), [](const Frame&) {}); }
-    CHECK_EQ(p.stats().seq_gaps, uint64_t(2 + 243));
+    Heartbeat h; h.type = 10;
+    auto run = [&](std::initializer_list<int> seqs) { Parser p; for (int s : seqs) { auto b = enc(h, 1, 1, uint8_t(s)); p.feed(b.data(), b.size(), [](const Frame&) {}); } return p.stats(); };
+    ParserStats s = run({0, 1, 2, 5, 6}); CHECK_EQ(s.seq_gaps, uint64_t(2));
+    s = run({254, 255, 0, 1, 3}); CHECK_EQ(s.seq_gaps, uint64_t(1));                             // the wrap is no gap
+    s = run({7, 7, 7, 8}); CHECK_EQ(s.seq_gaps, uint64_t(0)); CHECK_EQ(s.seq_repeats, uint64_t(2));
+    s = run({7, 9, 8, 10}); CHECK_EQ(s.seq_gaps, uint64_t(1)); CHECK_EQ(s.seq_late, uint64_t(1)); CHECK_EQ(s.seq_restarts, uint64_t(0));
+    s = run({100, 101, 0, 1, 2, 4}); CHECK_EQ(s.seq_gaps, uint64_t(1)); CHECK_EQ(s.seq_restarts, uint64_t(1));
+}
+
+TEST(the_sequence_is_the_expected_sources) {
+    Heartbeat h; h.type = 10; Parser p, q; p.expect(1, 1);
+    auto both = [&](uint8_t sys, uint8_t seq) { auto b = enc(h, sys, 1, seq); p.feed(b.data(), b.size(), [](const Frame&) {}); q.feed(b.data(), b.size(), [](const Frame&) {}); };
+    both(2, 0); both(1, 1); both(1, 5); CHECK_EQ(p.stats().seq_gaps, uint64_t(3)); CHECK_EQ(q.stats().seq_gaps, uint64_t(0));      // else the first one heard
+    p.reset(); both(2, 7); both(1, 100); both(1, 102); CHECK_EQ(p.stats().seq_gaps, uint64_t(4));                                // a new connection
+}
+
+TEST(an_empty_payload_is_no_mavlink_2_frame) {
+    std::vector<uint8_t> b = {kStx2, 0, 0, 0, 5, 1, 1, uint8_t(Attitude::ID), 0, 0};
+    const uint16_t crc = crc_acc(Attitude::CRC_EXTRA, crc_x25(b.data() + 1, b.size() - 1)); b.push_back(crc & 0xFF); b.push_back(crc >> 8);
+    b.insert(b.end(), golden::attitude.begin(), golden::attitude.end());
+    CHECK_EQ(parse(b).size(), size_t(1));
+}
+
+TEST(a_frame_that_never_ends_can_be_given_up) {
+    Parser p; Heartbeat h; h.type = 10; int n = 0; auto on = [&](const Frame&) { ++n; };
+    std::vector<uint8_t> b = {kStx2, 50, 0, 0, 0, 1, 1, uint8_t(Statustext::ID), 0, 0};         // a header and nothing after it
+    const auto g = enc(h, 1, 1, 1); b.insert(b.end(), g.begin(), g.end());
+    p.feed(b.data(), b.size(), on); CHECK_EQ(n, 0); CHECK_EQ(p.pending(), b.size()); CHECK_EQ(p.head(), uint64_t(0));
+    p.give_up(on); CHECK_EQ(n, 1); CHECK_EQ(p.pending(), size_t(0)); CHECK_EQ(p.head(), uint64_t(b.size())); CHECK_EQ(p.frame_end(), uint64_t(b.size()));
+    p.give_up(on); CHECK_EQ(n, 1); CHECK_EQ(p.head(), uint64_t(b.size()));
 }
 
 TEST(pack_unpack_roundtrip_all_fields) {

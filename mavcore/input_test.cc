@@ -348,6 +348,33 @@ TEST(samples_that_are_not_numbers_do_not_count) {
     b.at(1510); b.good(HOLD); b.tick(); CHECK(!b.t.ego(b.now).valid);          // the good ones are too old by now
 }
 
+TEST(the_beginning_of_a_frame_does_not_hold_back_the_rest) {
+    auto half = [](Bench& b) { for (uint8_t x : {0xFD, 50, 0, 0, 0, 1, 1, 253, 0, 0}) b.batch.push_back(x); };      // a STATUSTEXT that never comes
+    // a takeover behind it counts within 400 ms, not when enough other bytes have come
+    Bench b; b.active(); b.at(1100); b.good(GUIDED); b.cmd(0.5f, 2); b.at(1110); half(b); b.hb(MANUAL, true); b.tick(); CHECK(b.t.drive() == Drive::ACTIVE);
+    for (uint64_t s = 1120; s <= 1500; s += 10) { b.at(s); if (s % 50 == 0) b.cmd(0.5f, uint32_t(s)); b.tick(); }
+    CHECK(b.t.drive() == Drive::ACTIVE); b.at(1510); b.tick(); CHECK(b.t.drive() == Drive::YIELDED);
+    CHECK_EQ(b.t.state().hb_ms, uint64_t(1110));                   // dated when it was read
+    // what comes later, and completes the length, frees it as well: with the date of each
+    Bench c; c.up(); c.at(1100); half(c); c.att(1100, 0.1f); c.at(1200); c.att(1200, 0.2f); CHECK_EQ(c.t.state().att_ms, uint64_t(1200)); CHECK_EQ(c.t.state().rx_ms, uint64_t(1200));
+    Bench e; e.up(); e.at(1100); half(e); e.batching = true; e.hb(MANUAL, true); e.batching = false; e.deliver(); e.at(1200); e.att(1200, 0.1f); e.at(1300); e.att(1300, 0.1f);
+    CHECK_EQ(e.t.state().hb_ms, uint64_t(1100)); CHECK_EQ(e.t.state().att_ms, uint64_t(1300));
+    // such a report is no proof of a stop that left meanwhile
+    Bench d; d.active(); d.at(1100); half(d); d.batching = true; d.hb(HOLD, true); d.batching = false; d.deliver(); d.at(1110); d.t.disengage(d.now);
+    for (uint64_t s = 1120; s <= 1600; s += 10) { d.at(s); d.tick(); }
+    CHECK_EQ(d.t.health(d.now).stops, 2u);
+    // a slow port is no half frame: 280 bytes at 9600 baud take 292 ms
+    Bench f; f.up(); uint8_t w[mav::kMaxFrame]; mav::Statustext m; m.severity = 2; m.text.fill('x'); const size_t n = mav::encode_msg(1, 1, 9, m, w);
+    for (size_t i = 0; i < n; ++i) { f.at(1100 + 292 * i / n); f.batch.push_back(w[i]); f.deliver(); f.tick(); }
+    CHECK_EQ(f.count(Ev::STATUSTEXT), 1);
+}
+
+TEST(the_same_sample_again_does_not_get_younger) {
+    Bench b; b.up(); b.at(1200); b.good(HOLD); b.att(1200); b.pos(1200);
+    for (uint64_t s = 1300; s <= 1800; s += 100) { b.at(s); b.good(HOLD); b.att(1200); b.pos(1200); b.tick(); }
+    CHECK_EQ(b.t.state().att_ms, uint64_t(1200)); CHECK_EQ(b.t.state().pos_ms, uint64_t(1200)); CHECK(!b.t.ego(b.now).valid);
+}
+
 TEST(a_late_sample_is_dropped_and_a_wrapped_clock_goes_on) {
     Bench b; b.up(); b.at(1200); b.good(HOLD); b.att(1200, 0.5f); b.pos(1200, 7); b.att(1150, 0.1f); b.pos(1150, 3); b.tick();
     CHECK_NEAR(b.t.state().yaw, 0.5, 1e-6); CHECK_NEAR(b.t.state().n, 7, 1e-6); CHECK(b.t.link() == Link::UP);

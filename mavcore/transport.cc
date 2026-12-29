@@ -11,7 +11,9 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
+#include <thread>
 
 namespace mavcore {
 
@@ -31,7 +33,12 @@ speed_t baud_const(long b) {
 bool resolve(const std::string& host, const std::string& port, int socktype, sockaddr_in* out) {
     addrinfo hints{}, *res = nullptr;
     hints.ai_family = AF_INET; hints.ai_socktype = socktype;
-    if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) return false;
+    // An address first: it needs no name service. A name may take its time there, and nothing can interrupt that.
+    hints.ai_flags = AI_NUMERICHOST;
+    if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0) {
+        hints.ai_flags = 0; res = nullptr;
+        if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) return false;
+    }
     std::memcpy(out, res->ai_addr, sizeof(*out));
     freeaddrinfo(res);
     return true;
@@ -74,6 +81,15 @@ bool Transport::open(const std::string& ep, std::string* err) {
             tcsetattr(fd, TCSANOW, &t);          // best effort: an rpmsg tty may refuse parts of it
             tcflush(fd, TCIOFLUSH);
         }
+        termios is{};
+        const speed_t want = baud ? baud_const(baud) : 0;
+        if (baud && (tcgetattr(fd, &is) != 0 || cfgetispeed(&is) != want || cfgetospeed(&is) != want || (is.c_cflag & CSIZE) != CS8 ||
+                     (is.c_lflag & (ICANON | ECHO)) || (is.c_iflag & (IXON | ICRNL)) || (is.c_oflag & OPOST))) {
+            if (have_tio_) tcsetattr(fd, TCSANOW, &tio_saved_);
+            have_tio_ = false; ::close(fd);
+            if (err) *err = path + " does not take the serial settings";
+            return false;
+        }
         return opened(fd);
     }
     const auto p = rest.rfind(':');
@@ -93,7 +109,9 @@ bool Transport::open(const std::string& ep, std::string* err) {
                 if (errno != EINPROGRESS) { fail(err, "connect " + rest); ::close(fd); return false; }
                 pollfd pf{fd, POLLOUT, 0};
                 int soerr = 0; socklen_t sl = sizeof(soerr);
-                if (::poll(&pf, 1, 2000) != 1 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) != 0 || soerr) {
+                int r = 0;
+                for (int i = 0; i < 40 && r == 0 && !cancel_; ++i) { r = ::poll(&pf, 1, 50); if (r < 0 && errno == EINTR) r = 0; }
+                if (r != 1 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) != 0 || soerr) {
                     errno = soerr ? soerr : ETIMEDOUT; fail(err, "connect " + rest); ::close(fd); return false;
                 }
             }
@@ -126,15 +144,21 @@ void Transport::close() {
 
 void Transport::close_locked() {
     q_.clear(); q_bytes_ = 0; off_ = 0; conn_ = 0; full_ = false;
-    const int fd = fd_.exchange(-1);
+    int fd = fd_.exchange(-1);
+    if (fd < 0) { fd = dead_; dead_ = -1; }
     if (fd >= 0 && have_tio_) tcsetattr(fd, TCSANOW, &tio_saved_);      // leave the port as we found it
     have_tio_ = false;
     if (fd >= 0) ::close(fd);
 }
 
+void Transport::broken() {
+    cur_.clear(); q_.clear(); q_bytes_ = 0; off_ = 0; conn_ = 0; full_ = false;
+    dead_ = fd_.exchange(-1);
+}
+
 int Transport::read(uint8_t* buf, size_t n, int timeout_ms) {
     const int fd = fd_.load();
-    if (fd < 0) return -1;
+    if (fd < 0) { close(); return -1; }              // the writer may have left it to us
     pollfd pf{fd, POLLIN, 0};
     const int r = ::poll(&pf, 1, timeout_ms);
     if (r == 0) return 0;
@@ -146,14 +170,22 @@ int Transport::read(uint8_t* buf, size_t n, int timeout_ms) {
         if (k > 0) {
             if (lock_peer_ && (from.sin_addr.s_addr != peer_.sin_addr.s_addr || from.sin_port != peer_.sin_port))
                 return 0;                                // not our peer: ignored, never answered
-            if (!have_peer_) { peer_ = from; have_peer_ = true; lock_peer_ = true; }
+            if (!lock_peer_) {
+                std::lock_guard<std::mutex> l(wmu_);         // the writer reads it
+                peer_ = from; have_peer_ = true; lock_peer_ = true;
+            }
         }
     } else {
         k = sys_read(fd, buf, n);
     }
     if (k > 0) return static_cast<int>(k);
     if (k < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
-    if (k == 0 && (udp_ || serial_)) return 0;      // a raw tty returns 0 with no data: not an end
+    if (k == 0 && udp_) return 0;
+    if (k == 0 && serial_ && !(pf.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+        // a raw tty returns 0 with no data: not an end. But poll() may go on saying "readable"
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::min(timeout_ms, 5)));
+        return 0;
+    }
     close();                                         // end of stream or a hard error
     return -1;
 }
@@ -231,7 +263,7 @@ Put Transport::resume_locked() {
         cur_.clear(); ++refused_;                          // the channel does not take this frame: the link stays
         return Put::REFUSED;
     }
-    close_locked();                                        // EIO, ENXIO, EPIPE, EBADF ...: the device is gone
+    broken();                                              // EIO, ENXIO, EPIPE, EBADF ...: the device is gone
     return Put::GONE;
 }
 

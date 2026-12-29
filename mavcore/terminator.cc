@@ -133,6 +133,7 @@ Terminator::Terminator(Config cfg, Channel& ch, EventFn ev)
         {mav::EkfStatusReport::ID, cfg_.hz_ekf}, {mav::SysStatus::ID, cfg_.hz_sys},
         {mav::BatteryStatus::ID, cfg_.hz_battery}, {mav::RcChannels::ID, cfg_.hz_rc},
         {mav::ServoOutputRaw::ID, cfg_.hz_servo}};
+    parser_.expect(cfg_.vehicle_sysid, kCompAutopilot);
     for (const auto& [id, hz] : s) if (hz > 0) streams_.push_back({id, hz, 0, 0, false, false, 0});
 }
 
@@ -425,20 +426,44 @@ void Terminator::on_bytes(const uint8_t* data, size_t n, uint64_t now) {
         rx_defer_.insert(rx_defer_.end(), data, data + n);        // fed from inside the parser's callback
     } else {
         in_feed_ = true;
-        parser_.feed(data, n, [&](const mav::Frame& f) { handle(f); });
+        parse(data, n);
         while (!rx_defer_.empty()) {
             std::vector<uint8_t> d; d.swap(rx_defer_);
-            parser_.feed(d.data(), d.size(), [&](const mav::Frame& f) { handle(f); });
+            parse(d.data(), d.size());
         }
         in_feed_ = false;
     }
     leave();
 }
 
+// A frame is dated by the bytes that completed it, also if it could only be read later, behind the beginning of
+// another one that never ended.
+void Terminator::parse(const uint8_t* data, size_t n) {
+    const uint64_t t = rx_now_;
+    if (n) marks_.push_back({parser_.head() + parser_.pending() + n, t});
+    auto on = [&](const mav::Frame& f) {
+        size_t i = 0; while (i + 1 < marks_.size() && marks_[i].end < parser_.frame_end()) ++i;
+        rx_now_ = marks_.empty() ? t : marks_[i].ms;
+        handle(f);
+    };
+    if (n) parser_.feed(data, n, on); else parser_.give_up(on);
+    size_t k = 0; while (k < marks_.size() && marks_[k].end <= parser_.head()) ++k;
+    marks_.erase(marks_.begin(), marks_.begin() + long(k));
+    rx_now_ = t;
+}
+
+// marks_[0] is when the first byte that still waits was read.
+void Terminator::check_partial() {
+    if (in_feed_) return;
+    in_feed_ = true;
+    while (parser_.pending() && !marks_.empty() && age(marks_[0].ms) >= cfg_.partial_ms) parse(nullptr, 0);
+    in_feed_ = false;
+}
+
 void Terminator::disconnected(uint64_t now) {
     enter(now);
     lost();                                              // samples, requests, unsent frames
-    parser_.reset(); rx_defer_.clear();
+    parser_.reset(); marks_.clear(); rx_defer_.clear();
     hb_sent_ = sp_sent_ = false; hb_not_before_ = 0;     // the new connection hears from us at once
     out_.what = Frame::NONE; out_begun_ = false; arm_sent_ = mode_sent_ = false;
     for (Stop& s : stops_) {                             // and gets every stop that nobody has confirmed
@@ -464,7 +489,7 @@ void Terminator::forget_vehicle() {
 // back. A small step back is a late frame. A large one: another boot, and what we knew is of the one before.
 bool Terminator::newer(bool have, uint32_t last, uint32_t boot) {
     const int32_t d = int32_t(boot - last);
-    if (!have || d >= 0) return true;
+    if (!have || d > 0) return true;                     // the same time again is the same sample: it does not get younger
     if (d < -kReorderMs) lost();
     return false;
 }
@@ -948,7 +973,7 @@ Refuse Terminator::set_mode(uint32_t mode, uint64_t now) {
 void Terminator::tick(uint64_t now) {
     enter(now);                                          // a late tick is noticed here
     last_tick_ms_ = now_; ticked_ = true;
-    step(); all_ = true;
+    check_partial(); step(); all_ = true;
     leave();
 }
 
