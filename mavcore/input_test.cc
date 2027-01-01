@@ -306,12 +306,12 @@ TEST(a_clamped_command_keeps_its_curvature) {
     auto out = [](float v, float a) {
         Bench b; b.engaging(); b.at(1020); b.ack(176); b.hb(GUIDED, true); b.tick();
         for (; b.now < 3000;) { b.at(b.now + 10); if (b.now % 50 == 0) { b.good(GUIDED); b.steer(v, a); } b.tick(); }
-        CHECK_EQ(b.count(Ev::CLAMPED), v > 1 ? 1 : 0);
+        CHECK_EQ(b.count(Ev::CLAMPED), v > 1.5f ? 1 : 0);
         return check::last(b.sps());
     };
     const double curv = std::tan(0.3) / 0.6;
     auto s = out(0.5f, 0.3f); CHECK_NEAR(s.vx, 0.5, 1e-5); CHECK_NEAR(s.w, -0.5 * curv, 1e-5);
-    s = out(2.0f, 0.3f);      CHECK_NEAR(s.vx, 1.0, 1e-5); CHECK_NEAR(s.w, -curv, 1e-5);
+    s = out(2.0f, 0.3f);      CHECK_NEAR(s.vx, 1.5, 1e-5); CHECK_NEAR(s.w, -1.5 * curv, 1e-5);
     s = out(3.0f, 1.0f);      CHECK_NEAR(s.w, -1.0, 1e-5); CHECK_NEAR(s.vx, 0.6 / std::tan(1.0), 1e-5);
 }
 

@@ -233,11 +233,11 @@ TEST(commands_are_clamped_and_keep_their_curvature) {
     Rig g; g.engaged(); g.r.sps.clear();
     g.drive(5.0f, -9.0f, 3000);
     CHECK_NEAR(check::last(g.r.sps).vx, 5.0 / 9, 1e-5); CHECK_NEAR(check::last(g.r.sps).yaw_rate, 1.0, 1e-5);
-    for (auto& s : g.r.sps) { CHECK(std::fabs(s.vx) <= 1.0f + 1e-6f); CHECK(std::fabs(s.yaw_rate) <= 1.0f + 1e-6f); }
+    for (auto& s : g.r.sps) { CHECK(std::fabs(s.vx) <= 1.5f + 1e-6f); CHECK(std::fabs(s.yaw_rate) <= 1.0f + 1e-6f); }
     CHECK(g.t.health(g.now).clamped > 0);
     CHECK_EQ(g.count(Ev::CLAMPED), 1);                // the episode, not every command
     g.drive(-5.0f, 0, 3000);
-    CHECK_NEAR(check::last(g.r.sps).vx, -1.0, 1e-5);
+    CHECK_NEAR(check::last(g.r.sps).vx, -1.5, 1e-5);
 }
 
 TEST(rule1_no_command_for_300_ms_is_hold) {

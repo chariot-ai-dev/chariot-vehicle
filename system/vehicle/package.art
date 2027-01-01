@@ -32,7 +32,7 @@ node atomic MavCtrl {
         endpoint       : string = "serial:/dev/ttyRPMSG0"   // SITL: tcp:127.0.0.1:5760
         sysid          : uint32 = 1       // our identity: the vehicle's system id ...
         compid         : uint32 = 191     // ... as an onboard computer
-        v_max          : float  = 1.0     // m/s     (rule 7)
+        v_max          : float  = 1.5     // m/s     (rule 7)
         omega_max      : float  = 1.0     // rad/s
         accel_max      : float  = 1.0     // m/s^2
         decel_max      : float  = 2.5     // m/s^2

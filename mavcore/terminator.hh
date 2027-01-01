@@ -101,7 +101,7 @@ struct Config {
     uint32_t echo_ms = 1000;            // an ATTITUDE read this long ago dates no setpoint, and without one nothing moves
     uint32_t refused_quiet_ms = 2100;    // after a refused mode request: the controller wants 2 s without one
     uint32_t data_stale_ms = 1500;   // RC and EKF reports older than this are unknown, not "fine"
-    float    v_max = 1.0f;           // m/s      (rule 7)
+    float    v_max = 1.5f;           // m/s      (rule 7)
     float    omega_max = 1.0f;       // rad/s
     float    accel_max = 1.0f;       // m/s^2, slew towards a higher |v|
     float    decel_max = 2.5f;       // m/s^2, slew towards zero

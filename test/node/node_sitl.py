@@ -595,8 +595,8 @@ def run(rig: Rig, rep: Report, a, t_sub: float, T0: float) -> int:
     es = rig.since("ego", t + 2.0)
     v_cl = max(m.speed for _, m in es)
     hl = rig.wait_last("health", lambda m: m.clamped > c0, 1.0) or rig.last("health")
-    rep.add("command above v_max is clamped", hl.clamped > c0 and v_cl < 1.15,
-            "v=5.0 asked: speed max %.3f m/s (v_max 1.0); MavHealth.clamped %d -> %d" % (v_cl, c0, hl.clamped))
+    rep.add("command above v_max is clamped", hl.clamped > c0 and v_cl < 1.65,
+            "v=5.0 asked: speed max %.3f m/s (v_max 1.5); MavHealth.clamped %d -> %d" % (v_cl, c0, hl.clamped))
     rig.start_cmd(0.8, 0.0)
     time.sleep(1.0)
 
