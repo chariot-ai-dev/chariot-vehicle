@@ -22,7 +22,7 @@ jobs:
       - name: mav_msgs.hh is what the pinned MAVLink definitions give
         run: |
           git clone -q --filter=blob:none --no-checkout https://github.com/ArduPilot/mavlink.git "$RUNNER_TEMP/mavlink"
-          git -C "$RUNNER_TEMP/mavlink" checkout -q eda4b67d1723c1d6c4f5f046062a1f7fa3dd1dd3 -- message_definitions
+          git -C "$RUNNER_TEMP/mavlink" checkout -q 035ffa630d54de8e5fc0f4fafc32182287738819 -- message_definitions
           python tools/gen_msgs.py "$RUNNER_TEMP/mavlink/message_definitions/v1.0" | diff - mavproto/mav_msgs.hh
       - name: no tracked path overrides, sibling paths or host includes
         run: "! grep -rnE 'local_path_override|\\.\\./\\.\\./theia|/usr/include|-l:lib' --include=MODULE.bazel --include=*.bazel --include=.bazelrc ."
