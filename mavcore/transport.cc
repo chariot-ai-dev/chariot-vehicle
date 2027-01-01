@@ -148,6 +148,25 @@ void Transport::close_locked() {
     q_.clear(); q_bytes_ = 0; off_ = 0; conn_ = 0; full_ = false;
     int fd = fd_.exchange(-1);
     if (fd < 0) { fd = dead_; dead_ = -1; }
+    else {
+        // TCP, a simulator. What we wrote last is the HOLD, and both ways to lose it are closed here. ArduPilot's simulator throws
+        // away what it has read but not yet handled when it sees our end, so that comes 60 ms later. And a socket that is closed with
+        // unread bytes resets the connection, so we read until the peer has ended, too, or for 100 ms.
+        int type = 0; socklen_t tl = sizeof type;
+        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) == 0 && type == SOCK_STREAM) {
+            auto read_on = [&](int ms) {                 // false: the peer has ended
+                uint8_t rest[1024]; pollfd pf{fd, POLLIN, 0};
+                const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+                while (std::chrono::steady_clock::now() < end) {
+                    const int r = ::poll(&pf, 1, 10);
+                    if (r < 0 && errno != EINTR) return false;
+                    if (r > 0 && ::recv(fd, rest, sizeof rest, 0) <= 0) return false;
+                }
+                return true;
+            };
+            if (read_on(60) && ::shutdown(fd, SHUT_WR) == 0) read_on(100);
+        }
+    }
     if (fd >= 0 && have_tio_) tcsetattr(fd, TCSANOW, &tio_saved_);      // leave the port as we found it
     have_tio_ = false;
     if (fd >= 0) ::close(fd);

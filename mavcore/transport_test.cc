@@ -83,6 +83,30 @@ TEST(udp_listener_answers_its_first_peer_only) {
     Transport bad; std::string e; CHECK(!bad.open("udp:99999", &e)); CHECK(!bad.open("udp:12ab", &e));
 }
 
+// The last frame before the end is a HOLD. Unread bytes of the peer must not make the close a reset, and the end must come clearly
+// after the frame: ArduPilot's simulator drops what it has not handled when it sees the end.
+TEST(tcp_close_gives_the_last_frame_time) {
+    using clock = std::chrono::steady_clock;
+    uint16_t port; int s = listen_tcp(&port);
+    Transport t; CHECK(t.open("tcp:127.0.0.1:" + std::to_string(port)));
+    int c = ::accept(s, nullptr, nullptr); CHECK(c >= 0);
+    uint8_t junk[3000] = {}; CHECK_EQ(::send(c, junk, sizeof junk, 0), ssize_t(sizeof junk));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const uint8_t hold[4] = {1, 2, 3, 4};
+    ssize_t got = -1, end = -1; clock::duration between{};
+    std::thread peer([&] {
+        uint8_t b[16]; got = ::recv(c, b, sizeof b, 0); const auto at = clock::now();
+        end = ::recv(c, b, sizeof b, 0); between = clock::now() - at;
+        ::close(c);
+    });
+    CHECK(t.write(hold, 4));
+    const auto t0 = clock::now(); t.close(); const auto took = clock::now() - t0;
+    peer.join();
+    CHECK_EQ(got, ssize_t(4)); CHECK_EQ(end, ssize_t(0));
+    CHECK(between > std::chrono::milliseconds(40)); CHECK(took < std::chrono::milliseconds(250));
+    ::close(s);
+}
+
 TEST(tcp_write_after_peer_close_does_not_kill_the_process) {
     uint16_t port; int s = listen_tcp(&port);
     Transport t; CHECK(t.open("tcp:127.0.0.1:" + std::to_string(port)));

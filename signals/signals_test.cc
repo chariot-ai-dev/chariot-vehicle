@@ -132,18 +132,14 @@ TEST(hazard_from_the_link) {
     CHECK(b.s.left); CHECK(b.s.right); CHECK(std::string(b.s.why) == std::string("both link lost"));
     b.m.link = Link::Ok; b.run(3000); CHECK(!b.s.left); CHECK(!b.s.right);
 }
-TEST(hazard_without_motion_while_armed) {
-    Bench b; b.run(1000); b.reports = false; b.run(900); CHECK(!b.s.left);
-    b.run(200); CHECK(b.s.left); CHECK(b.s.right); CHECK(!b.s.stop);
-    b.reports = true; b.run(3000); CHECK(!b.s.left); CHECK(b.s.stop);
-}
-TEST(no_hazard_without_motion_while_disarmed) {
-    Bench b(false); b.run(1000); b.reports = false; b.run(5000); CHECK(!b.s.left); CHECK(!b.s.right);
-}
-TEST(armed_and_never_any_motion) {                                 // no EgoState at all: a second from the arming
-    Bench b; b.reports = false; Motion m; m.armed = true; m.link = Link::Ok;
-    b.run(5000); b.sig.motion(m); b.run(980); CHECK(!b.s.left);
-    b.run(60); CHECK(b.s.left && b.s.right);
+TEST(no_speed_is_no_fault) {                                       // indoors there is no position, so no EgoState
+    Bench b; b.run(1000); b.reports = false; int lit = 0;
+    b.run(60000, [&] { lit += b.s.left || b.s.right; }); CHECK_EQ(lit, 0); CHECK(!b.s.stop);
+    Bench n; n.reports = false; Motion m; m.armed = true; m.link = Link::Ok; n.sig.motion(m);      // never any at all
+    n.run(60000, [&] { lit += n.s.left || n.s.right || n.s.stop; }); CHECK_EQ(lit, 0);
+    n.drive_on = true; n.drive.fault = true; n.run(400); CHECK(n.s.left && n.s.right);             // a fault that is told is one
+    n.drive.fault = false; n.run(3000); CHECK(!n.s.left);
+    m.link = Link::Lost; n.sig.motion(m); n.step(); CHECK(n.s.left && n.s.right);                  // and so is a lost link
 }
 TEST(nothing_ever_heard_is_dark) {
     Bench b; b.reports = false; b.run(10000);
@@ -199,6 +195,20 @@ TEST(stop_lamp_stands_while_armed) {
     Bench b; b.run(500); CHECK(b.s.stop); CHECK(std::string(b.s.why) == std::string("stop stands"));
     b.m.armed = false; b.run(100); CHECK(!b.s.stop);
 }
+TEST(stop_lamp_without_a_speed) {                                  // the controller's word, while it can be heard
+    Bench b; b.reports = false; Motion m; m.armed = true; m.link = Link::Ok; b.sig.motion(m); b.run(100); CHECK(!b.s.stop);
+    m.holds = true; b.sig.motion(m); b.step(); CHECK(b.s.stop); CHECK(std::string(b.s.why) == std::string("stop holds"));
+    m.link = Link::Unknown; b.sig.motion(m); b.step(); CHECK(!b.s.stop);
+    m.link = Link::Ok; m.armed = false; b.sig.motion(m); b.step(); CHECK(!b.s.stop);
+    Bench d; d.m.holds = true; d.speed(1.0, 1.0); d.run(1500); CHECK(!d.s.stop);                   // a speed wins
+    d.reports = false; d.run(1100); CHECK(d.s.stop);
+}
+TEST(standing_and_moving_have_a_gap) {                             // from 0.03 m/s it moves, from half of that it stands
+    Bench b; b.run(1000); b.speed(0.02, 0.5); b.run(2000); CHECK(b.s.stop);
+    b.speed(0.1, 0.5); b.run(2000); CHECK(!b.s.stop);
+    b.speed(0.02, 0.05); b.run(3000); CHECK(!b.s.stop);
+    b.speed(0.01, 0.5); b.run(2000); CHECK(b.s.stop);
+}
 TEST(noise_is_not_slowing) {                                       // ten minutes at each speed, 3 cm/s of noise
     for (double v : {0.3, 0.8, 1.5, -0.3}) {
         Bench b; b.noise = 0.03; b.speed(v, 0.5); b.run(2000);
@@ -221,6 +231,14 @@ TEST(slowing_is_seen_through_noise) {
 TEST(a_hole_in_the_reports_is_no_slowing) {
     Bench b; b.m.armed = false; b.speed(1.2, 1.0); b.run(1500); b.reports = false; b.run(1500);
     b.m.v = 0.4; b.reports = true; bool seen = false; b.run(2000, [&] { seen |= b.s.stop; }); CHECK(!seen);
+}
+TEST(a_hole_shorter_than_the_window) {                            // the speeds before and after it are no slope, either
+    Signals s; State o; Motion m; m.link = Link::Ok; bool seen = false; uint64_t t = 5000;
+    CHECK(s.params().set("slope_ms", 1000)); CHECK(s.params().set("motion_ms", 600));
+    for (; t < 8000; t += 20) { m.ts_ms = t; m.v = 1.2; s.motion(m); s.tick(t, o); }
+    for (; t < 8700; t += 20) s.tick(t, o);
+    for (; t < 11000; t += 20) { m.ts_ms = t; m.v = 0.4; s.motion(m); s.tick(t, o); seen |= o.stop; }
+    CHECK(!seen);
 }
 TEST(other_report_rates) {
     for (int every : {10, 20, 100, 200}) {
@@ -329,7 +347,8 @@ TEST(horn_not_from_an_old_request) {
 // ---- one sound at a time
 TEST(horn_before_chime_before_beeps) {
     Bench b; b.drive_on = true; b.drive.waits = b.drive.reverses = true; b.run(1900); CHECK(b.beeps >= 1);
-    while (!b.chimes) b.step();
+    for (int i = 0; i < 100 && !b.chimes; ++i) b.step();
+    CHECK_EQ(b.chimes, 1); CHECK(b.s.sound == Sound::Chime);      // a beep was due at the same moment: left out
     b.say(want(Source::Person)); Request r = want(Source::Person); r.horn_seq = 1; b.say(r); b.step();
     CHECK(b.s.sound == Sound::Horn); CHECK_EQ(b.horns, 1);         // in the middle of the chime
     while (b.s.sound == Sound::Horn) b.step();
@@ -346,6 +365,12 @@ TEST(chime_over_a_beep) {
     Bench b; b.drive_on = true; b.drive.reverses = true; b.run(800); b.drive.waits = true; bool beep_cut = false;
     b.run(12000, [&] { beep_cut |= b.s.sound == Sound::Back && b.chimes && b.now - b.chime_at.back() < 800; });
     CHECK(b.chimes >= 2); CHECK(!beep_cut);
+}
+
+TEST(beep_never_over_another_sound) {                              // beeps are due while the horn and the chime sound
+    Bench b; b.drive_on = true; b.drive.reverses = true; b.run(840); b.say(want(Source::Person));
+    Request r = want(Source::Person); r.horn_seq = 1; b.say(r); int ms = 0; b.run(600, [&] { ms += b.s.sound == Sound::Horn ? 20 : 0; });
+    CHECK_EQ(ms, 400); CHECK_EQ(b.horns, 1);
 }
 
 // ---- requests
@@ -376,9 +401,9 @@ TEST(nonsense_is_nothing) {
     Bench b; Request r = want(static_cast<Source>(9), Turn::Left); b.say(r); b.say(want(Source::None, Turn::Left));
     r = want(Source::Drive, static_cast<Turn>(3)); r.light = static_cast<Light>(-4); b.say(r); b.step();
     CHECK(!b.s.left && !b.s.right && !b.s.tail);
-    b.run(100); Motion m = b.m; m.v = kNan; b.reports = false; b.run(900);
+    b.run(1000); CHECK(b.s.stop); Motion m = b.m; m.v = kNan; b.reports = false; b.run(900);
     for (int i = 0; i < 20; ++i) { m.ts_ms = b.now; b.sig.motion(m); b.step(); }   // a speed that is no number is no report
-    CHECK(b.s.left && b.s.right);
+    CHECK(!b.s.stop);
 }
 
 // ---- time and bookkeeping

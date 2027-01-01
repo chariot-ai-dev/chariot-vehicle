@@ -5,6 +5,7 @@ package(default_visibility = ["//visibility:public"])
 # The rules. No Theia.
 cc_library(
     name = "signals",
+    linkopts = ["-lm"],
     hdrs = ["output.hh", "signals.hh"],
     copts = ["-std=c++17", "-Wall", "-Wextra"],
 )

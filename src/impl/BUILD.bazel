@@ -31,6 +31,7 @@ cc_library(
 
 cc_library(
     name = "vehicle_impl",
+    linkopts = ["-lm"],
     srcs = [
         "ChairSignals_handlers.cc",
         "MavCtrl_handlers.cc",

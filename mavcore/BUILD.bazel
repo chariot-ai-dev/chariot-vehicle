@@ -4,6 +4,7 @@ package(default_visibility = ["//visibility:public"])
 
 cc_library(
     name = "mavcore",
+    linkopts = ["-lm"],
     srcs = ["connector.cc", "terminator.cc", "transport.cc"],
     hdrs = ["channel.hh", "connector.hh", "params.hh", "terminator.hh", "transport.hh"],
     copts = ["-std=c++17", "-Wall", "-Wextra"],

@@ -18,6 +18,7 @@ struct ChairSignalsState {
     std::unique_ptr<signals::Sounder> sounder;
     uint32_t state_period_ms = 100, sent = 0, played = 0;
     uint64_t next_ms = 0;
+    bool state_holds = false, health_holds = false;   // what MavState and MavHealth say: it stands or brakes
 };
 
 }  // namespace ara::vehicle

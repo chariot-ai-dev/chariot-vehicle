@@ -26,6 +26,15 @@ TEST(request) {
     m.fault = m.reverses = true; m.waits = m.dark = false; const auto q = request_of(m);
     CHECK(!q.waits && q.fault && !q.dark && q.reverses);
 }
+TEST(holds) {
+    MavState m{}; CHECK(!holds_of(m));
+    m.mode = 4; CHECK(!holds_of(m)); m.samples = 1; CHECK(holds_of(m));                       // HOLD, once it is known
+    m.mode = 15; CHECK(!holds_of(m)); m.parking_brake = static_cast<decltype(m.parking_brake)>(1); CHECK(holds_of(m));
+    m = MavState{}; m.samples = 1; m.sticks_neutral = true; CHECK(!holds_of(m));              // MANUAL
+    m.samples = 1 | 64; CHECK(!holds_of(m)); m.rc_channels = 8; CHECK(holds_of(m)); m.sticks_neutral = false; CHECK(!holds_of(m));
+    MavHealth h{}; CHECK(!holds_of(h)); h.stops = 2; CHECK(holds_of(h)); h.stops = 0;
+    h.drive = static_cast<decltype(h.drive)>(5); CHECK(holds_of(h));
+}
 TEST(state) {
     signals::State s; s.ts_ms = 1ull << 40; s.seq = 5; s.right = s.stop = s.tail = true; s.sound = signals::Sound::Back;
     s.sound_seq = 3; s.period_ms = 667; s.on_ms = 333; s.phase_ms = 20; std::strcpy(s.why, "right drive");

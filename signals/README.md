@@ -8,7 +8,7 @@ same code to the simulators. The node `ChairSignals` (`system/vehicle`) feeds it
 | What | When |
 |---|---|
 | blinker left / right | a source is about to turn. A person's wish wins over the chair's. At least three blinks once begun; 1.5 Hz, half on |
-| both blinkers | fault, the link to the controller lost, no motion report for 1 s while armed |
+| both blinkers | a source reports a fault, or the link to the controller is lost |
 | stop lamp | slows by more than 0.3 m/s2, and 0.5 s longer; stands while armed |
 | tail light | light ON, or AUTO and dark. A person's ON or OFF wins over the chair's |
 | reversing light, beeps | goes backwards (faster than 0.03 m/s) or is about to; a beep a second |
@@ -20,7 +20,9 @@ same code to the simulators. The node `ChairSignals` (`system/vehicle`) feeds it
 - Blinkers end with a whole blink. The other side, or both, begins at once: three blinks of the wrong side would mislead.
 - The link is lost when it was up and is not any more, or the connector itself has been silent for 1 s. One that was never up is unknown: no
   blinking on a bench. Without any `MavState` the chair counts as not armed.
-- Without a fresh `EgoState` the speed is unknown: no stop lamp, and no reversing light unless a source asks for it. The chime then believes the source that it stands.
+- Without a fresh `EgoState` the speed is unknown. That is no fault: indoors the chair has no position. The stop lamp then shows what the
+  connector says of an armed chair: HOLD, the parking brake set, the sticks let go in MANUAL, or a stop under way. If it says nothing of
+  that, the lamp is off. No reversing light unless a source asks for it; the chime believes the source that it stands.
 - The speed is noisy, so it is judged over 0.5 s (mean and slope). The stop lamp comes 0.2 to 0.3 s after the chair begins to slow by 1 m/s2.
 - A horn press too soon after the last is dropped. The first `horn_seq` a service hears is no press, so that its restart never sounds the
   horn; neither is a return to 0, when the sender starts again. In the simulators (`sig_new`) the count begins at 0, and the first press counts.

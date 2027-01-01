@@ -26,7 +26,7 @@ struct Params {
     double stop_hold_ms  = 500;
     double slope_ms      = 500;    // the speed is judged over this time: a single value is noise
     double move_mps      = 0.03;   // faster is moving; below half of it, it stands again
-    double motion_ms     = 1000;   // no report for so long: the motion, or the link, is unknown
+    double motion_ms     = 1000;   // no report for so long: the speed is unknown, or the link lost
     double chime_after_ms = 2000;
     double chime_again_ms = 4000;
     double chime_max     = 3;
@@ -79,6 +79,7 @@ struct Motion {                                 // what the chair does, from its
     uint64_t ts_ms = 0;                         // of v, x, y. 0: never heard of
     double v = 0, x = 0, y = 0;                 // m/s, + forward; m
     bool armed = false;
+    bool holds = false;                         // the controller says that it stands or brakes: counts while v is unknown
     Link link = Link::Unknown;
 };
 
@@ -179,7 +180,7 @@ public:
     }
 
     void motion(const Motion& m) {
-        motion_.armed = m.armed; motion_.link = m.link;
+        motion_.armed = m.armed; motion_.holds = m.holds; motion_.link = m.link;
         if (m.ts_ms == 0 || m.ts_ms == motion_.ts_ms || !std::isfinite(m.v)) return;    // no report, or the same one
         motion_.ts_ms = m.ts_ms; motion_.v = m.v; motion_.x = m.x; motion_.y = m.y;
         track_.add(m.ts_ms, m.v, p_.slope_ms, p_.motion_ms);
@@ -199,19 +200,15 @@ public:
 
         // what the chair does
         const bool fresh = motion_.ts_ms && double(now > motion_.ts_ms ? now - motion_.ts_ms : motion_.ts_ms - now) < p_.motion_ms;
-        if (!motion_.armed) armed_ = false;
-        else if (!armed_) { armed_ = true; armed_ms_ = now; }
-        const uint64_t heard = motion_.ts_ms <= now ? std::max(motion_.ts_ms, armed_ms_) : armed_ms_;
-        const bool blind = armed_ && !fresh && double(now - heard) >= p_.motion_ms;
         const bool moves = fresh && moving_, stands = fresh && !moving_;
 
         State s;
         s.ts_ms = now;
 
-        // blinkers
+        // blinkers. An unknown speed is no fault: indoors the chair has no position, and so no EgoState
         const bool fault = person.fault || drive.fault, lost = motion_.link == Link::Lost;
         const Request& turner = person.turn != Turn::None ? person : drive;
-        const unsigned want = fault || lost || blind ? 3u : unsigned(turner.turn);
+        const unsigned want = fault || lost ? 3u : unsigned(turner.turn);
         blink(want, now);
         s.left = sides_ & 1; s.right = sides_ & 2;
         s.period_ms = period(); s.on_ms = s.period_ms / 2;
@@ -219,7 +216,8 @@ public:
 
         // stop lamp
         const bool slows = fresh && slowed_ && (now < slowed_ms_ || double(now - slowed_ms_) <= p_.stop_hold_ms);
-        s.stop = slows || (stands && armed_);
+        const bool holds = !fresh && motion_.holds && motion_.link == Link::Ok;         // without a speed: the controller's word
+        s.stop = slows || (motion_.armed && (stands || holds));
 
         // tail light
         const Light light = person.light != Light::Auto ? person.light : drive.light;
@@ -229,8 +227,8 @@ public:
         sounds(now, (person.waits || drive.waits) && !moves, moves, s.back);
         s.sound = sound_; s.sound_seq = sound_seq_;
 
-        explain(s, sides_ != want ? "ends" : fault ? "fault" : lost ? "link lost" : blind ? "no motion"
-                   : &turner == &person ? "person" : "drive", slows);
+        explain(s, sides_ != want ? "ends" : fault ? "fault" : lost ? "link lost"
+                   : &turner == &person ? "person" : "drive", slows ? "slows" : stands ? "stands" : "holds");
         s.seq = ++seq_;
         const bool changed = !ticked_ || s.left != last_.left || s.right != last_.right || s.stop != last_.stop ||
             s.tail != last_.tail || s.back != last_.back || s.sound != last_.sound ||
@@ -251,7 +249,7 @@ private:
             req_[0] = req_[1] = Request();
             if (motion_.ts_ms > now) { motion_.ts_ms = 0; track_.clear(); moving_ = backwards_ = slowed_ = false; }
             if (slowed_ms_ > now) slowed_ = false;
-            armed_ = false; sides_ = 0; ending_ = false; sound_ = Sound::None;
+            sides_ = 0; ending_ = false; sound_ = Sound::None;
             waiting_ = chimed_ = horned_ = horn_pressed_ = beeping_ = placed_ = false; chimes_ = 0;
         }
         now_ = now;
@@ -306,14 +304,14 @@ private:
         }
     }
 
-    void explain(State& s, const char* blinks, bool slows) const {
+    void explain(State& s, const char* blinks, const char* stops) const {
         const char* side = sides_ == 3 ? "both " : sides_ == 1 ? "left " : "right ";
         int n = 0;
         auto add = [&](const char* a, const char* b) {
             if (n < int(sizeof s.why)) n += std::snprintf(s.why + n, sizeof s.why - size_t(n), "%s%s%s", n ? ", " : "", a, b);
         };
         if (sides_) add(side, blinks);
-        if (s.stop) add("stop ", slows ? "slows" : "stands");
+        if (s.stop) add("stop ", stops);
         if (s.back) add("back", "");
         if (s.sound == Sound::Horn) add("horn", "");
         if (s.sound == Sound::Chime) add("chime", "");
@@ -324,8 +322,8 @@ private:
     Request req_[2];                                                  // the person's, the chair's own
     Motion motion_;
     SpeedTrack track_;
-    bool moving_ = false, backwards_ = false, slowed_ = false, armed_ = false;
-    uint64_t slowed_ms_ = 0, armed_ms_ = 0;
+    bool moving_ = false, backwards_ = false, slowed_ = false;
+    uint64_t slowed_ms_ = 0;
     unsigned sides_ = 0;                                              // what blinks: 1 left, 2 right
     bool ending_ = false;
     uint64_t blink_ms_ = 0, last_blink_ms_ = 0, end_ms_ = 0;

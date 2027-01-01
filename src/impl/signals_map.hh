@@ -22,6 +22,15 @@ inline signals::Request request_of(const SignalRequest& m) {
     return r;
 }
 
+// What the connector says about standing or braking when there is no speed: HOLD, the parking brake, sticks let go in MANUAL,
+// a stop that is under way. A report that has not come (MavState.samples) says nothing.
+inline bool holds_of(const MavState& m) {
+    const bool mode = m.samples & 1, rc = m.samples & 64;
+    return (mode && m.mode == 4) || (mode && m.mode == 0 && rc && m.rc_channels > 0 && m.sticks_neutral) ||
+           static_cast<int>(m.parking_brake) == 1;
+}
+inline bool holds_of(const MavHealth& m) { return static_cast<int>(m.drive) == 5 || m.stops != 0; }
+
 inline SignalState signal_message(const signals::State& s, uint32_t seq, uint32_t outputs) {
     SignalState m{};
     m.ts_ms = s.ts_ms; m.seq = seq;

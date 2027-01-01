@@ -25,6 +25,7 @@ uint64_t now_ms() {                                   // CLOCK_MONOTONIC, as ts_
 // One look at everything; sends when something changed, and at the rate of state_hz.
 void step(ChairSignals& node, ChairSignalsState& s) {
     const uint64_t now = now_ms();
+    s.motion.holds = s.state_holds || s.health_holds;
     s.motion.link = s.link.at(now, s.rules.params().motion_ms);
     s.rules.motion(s.motion);
     const bool changed = s.rules.tick(now, s.shown);
@@ -81,10 +82,12 @@ void ChairSignals::handle_cast(const EgoState& msg, ChairSignalsState& s) {
 
 void ChairSignals::handle_cast(const MavState& msg, ChairSignalsState& s) {
     s.motion.armed = msg.armed;
+    s.state_holds = holds_of(msg);
     s.link.heard(static_cast<int>(msg.link), now_ms());
 }
 
 void ChairSignals::handle_cast(const MavHealth& msg, ChairSignalsState& s) {
+    s.health_holds = holds_of(msg);
     s.link.heard(static_cast<int>(msg.link), now_ms());
 }
 
