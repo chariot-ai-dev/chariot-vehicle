@@ -19,7 +19,8 @@ protocol: the rest of the stack sees only the typed messages of `system.mavlink`
 |---|---|
 | `mavproto/` | the MAVLink 2 protocol library: frames, CRC, signing skipped on receive; `mav_msgs.hh` (generated), golden frames |
 | `mavcore/` | `transport` (serial / RPMsg tty, TCP, UDP), `terminator`: link, vehicle state, command path, failsafe rules (no I/O, time injected), and `connector`, which joins the two for a reader and a control thread. No Theia |
-| `system/vehicle/` | the nodes `MavCtrl` (0xD07D2601) and `MavLink` (0xD07D2602), package `system.vehicle` |
+| `signals/` | the rules of the lamps and sounds ([README](signals/README.md)), without Theia, and their C interface for the simulators |
+| `system/vehicle/` | the nodes `MavCtrl` (0xD07D2601), `MavLink` (0xD07D2602) and `ChairSignals` (0xD07D2603), package `system.vehicle` |
 | `src/impl/` | the node implementations |
 | `src/lib/`, `proto/` | generated from `system/vehicle/package.art` (`tools/gen_code.sh`), tracked, compared by CI |
 | `cli/` | [mavcli](cli/README.md), the command line: it only reads; the builds for service and bench are separate targets |

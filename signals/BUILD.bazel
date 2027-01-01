@@ -1,0 +1,26 @@
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+# The rules. No Theia.
+cc_library(
+    name = "signals",
+    hdrs = ["output.hh", "signals.hh"],
+    copts = ["-std=c++17", "-Wall", "-Wextra"],
+)
+
+# The same rules behind a C interface, for the simulators.
+cc_library(
+    name = "signals_c",
+    srcs = ["signals_c.cc"],
+    hdrs = ["signals_c.h"],
+    copts = ["-std=c++17", "-Wall", "-Wextra", "-fPIC"],
+    deps = [":signals"],
+)
+
+cc_test(
+    name = "signals_test",
+    srcs = ["signals_test.cc", "//:test/check.hh"],
+    copts = ["-std=c++17", "-Wall", "-Wextra"],
+    deps = [":signals", ":signals_c"],
+)

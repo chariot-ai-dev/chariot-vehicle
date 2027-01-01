@@ -15,6 +15,7 @@ package(default_visibility = ["//visibility:public"])
 cc_library(
     name = "vehicle_state",
     hdrs = [
+        "ChairSignals_state.hh",
         "MavCtrl_state.hh",
     ],
     # The lib #includes these as "impl/<Node>_state.hh", so the include
@@ -24,16 +25,19 @@ cc_library(
     deps = [
         "@pero_theia//platform/runtime:runtime",
         "//mavcore",
+        "//signals",
     ],
 )
 
 cc_library(
     name = "vehicle_impl",
     srcs = [
+        "ChairSignals_handlers.cc",
         "MavCtrl_handlers.cc",
         "MavLink_handlers.cc",
         "mav_hub.hh",
         "mav_map.hh",
+        "signals_map.hh",
     ],
     copts = [
         "-std=c++17",
@@ -44,6 +48,7 @@ cc_library(
     deps = [
         "//src/lib:vehicle_lib",
         "//mavcore",
+        "//signals",
     ],
 )
 
@@ -53,4 +58,11 @@ cc_test(
     copts = ["-std=c++17", "-Wall", "-Wextra"],
     linkopts = ["-lutil", "-lpthread"],
     deps = [":vehicle_impl", "//mavproto"],
+)
+
+cc_test(
+    name = "signals_map_test",
+    srcs = ["signals_map.hh", "signals_map_test.cc", "//:test/check.hh"],
+    copts = ["-std=c++17", "-Wall", "-Wextra"],
+    deps = [":vehicle_impl", "//signals"],
 )

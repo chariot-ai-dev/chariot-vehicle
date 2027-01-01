@@ -28,6 +28,7 @@
 
 #include "system/mavlink/mavlink.pb.h"
 #include "system/contracts/contracts.pb.h"
+#include "system/signals/signals.pb.h"
 
 
 
@@ -66,4 +67,12 @@ THEIA_DECLARE_REMOTE_CODEC(system_mavlink_MavHealth)
 #ifndef THEIA_CODEC_system_mavlink_MavEvent
 #define THEIA_CODEC_system_mavlink_MavEvent
 THEIA_DECLARE_REMOTE_CODEC(system_mavlink_MavEvent)
+#endif
+#ifndef THEIA_CODEC_system_signals_SignalRequest
+#define THEIA_CODEC_system_signals_SignalRequest
+THEIA_DECLARE_REMOTE_CODEC(system_signals_SignalRequest)
+#endif
+#ifndef THEIA_CODEC_system_signals_SignalState
+#define THEIA_CODEC_system_signals_SignalState
+THEIA_DECLARE_REMOTE_CODEC(system_signals_SignalState)
 #endif

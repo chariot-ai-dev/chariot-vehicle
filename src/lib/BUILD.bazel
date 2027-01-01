@@ -17,6 +17,8 @@ cc_library(
         "MavCtrl_netgraph.hh",
         "MavLink.hh",
         "MavLink_netgraph.hh",
+        "ChairSignals.hh",
+        "ChairSignals_netgraph.hh",
         "vehicle_codecs.hh",
         "Log.hh",
     ],
@@ -34,6 +36,8 @@ cc_library(
         "@chariot_contracts//proto/system/contracts:contracts_proto",
         # imported package's proto (this package references its messages).
         "@chariot_contracts//proto/system/mavlink:mavlink_proto",
+        # imported package's proto (this package references its messages).
+        "@chariot_contracts//proto/system/signals:signals_proto",
         # The State structs the lib binds as the GenServer State type live
         # in the (write-once, app-owned) impl/<Node>_state.hh headers,
         # exposed by the leaf vehicle_state target — depended

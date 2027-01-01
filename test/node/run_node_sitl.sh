@@ -41,6 +41,7 @@ link() { [ -e "$2" ] && [ ! -L "$2" ] && { echo "$2 exists and is not a link" >&
 link "$PKG/system/vehicle" "$WS/system/vehicle"
 link "$CONTRACTS/system/contracts" "$WS/system/contracts"
 link "$CONTRACTS/system/mavlink" "$WS/system/mavlink"
+link "$CONTRACTS/system/signals" "$WS/system/signals"
 
 D="$ARDUPILOT/Tools/autotest/default_params"
 SITL_PID=""; PHYS_PID=""

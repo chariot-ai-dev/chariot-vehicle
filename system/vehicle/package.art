@@ -2,10 +2,12 @@
 // The protocol and the rules live in two libraries without Theia (mavproto, mavcore); MavCtrl maps them to
 // the ports, MavLink owns the byte channel. The messages are contracts: system.mavlink (requests, state,
 // health, events, MavDriveCmd) and system.contracts (EgoState, AckermannCmd), both in chariot-contracts.
+// And the signal service (system.signals): the lamps and sounds, which only listens to the connector.
 package system.vehicle
 
 import system.contracts.*
 import system.mavlink.*
+import system.signals.*
 
 // ---- nodes -------------------------------------------------------------------------------------------
 // The terminator. A 10 ms timer runs mavcore::Terminator::tick (heartbeat, link timeouts, the setpoint
@@ -60,4 +62,45 @@ node runnable MavLink {
     tipc type=0xD07D2602 instance=0
     tag = "MavL"
     ports { }
+}
+
+// The lamps and sounds. The rules are signals/signals.hh (signals/README.md); this node feeds them and sends
+// SignalState at 10 Hz and with every change. It belongs into a process of its own, never into the connector's:
+// nothing that drives waits for it. Without MavState and MavHealth the link is unknown and the chair counts as
+// not armed; without EgoState its speed is unknown.
+node atomic ChairSignals {
+    tipc type=0xD07D2603 instance=0
+    requires_timers
+    reporting = true
+    tag = "Sign"
+    ports {
+        receiver request_in requires SignalRequestFeed
+        receiver ego_in     requires EgoStateFeed
+        receiver mav_in     requires MavStateFeed
+        receiver health_in  requires MavHealthFeed
+        sender   signal_out provides SignalStateFeed
+    }
+    // Proposals, all of them. A value that is no number or out of range (Params::rows) is said on stderr, and the
+    // default is used: wrong lamps are better than none.
+    params {
+        blink_hz       : float  = 1.5
+        blinks_min     : uint32 = 3
+        stop_decel     : float  = 0.3     // m/s^2
+        stop_hold_ms   : uint32 = 500
+        slope_ms       : uint32 = 500     // the speed is judged over this time
+        move_mps       : float  = 0.03    // m/s: faster is moving
+        motion_ms      : uint32 = 1000    // no EgoState, or nothing from the connector, for so long: unknown
+        chime_after_ms : uint32 = 2000
+        chime_again_ms : uint32 = 4000
+        chime_max      : uint32 = 3       // at one place
+        place_m        : float  = 1.0     // m: farther is another place
+        chime_ms       : uint32 = 800     // how long each sound takes
+        horn_ms        : uint32 = 400
+        horn_gap_ms    : uint32 = 1000    // from one horn to the next
+        beep_ms        : uint32 = 200
+        beep_every_ms  : uint32 = 1000
+        state_hz       : float  = 10.0    // SignalState
+        lamps          : string = "none"  // the way to the lamps (signals/output.hh): none exists yet
+        sounder        : string = "none"  // the way to the sounder: the same
+    }
 }
