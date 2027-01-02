@@ -13,7 +13,7 @@ inline OdomSample odom_sample(const Terminator& t, const Ego& e, uint64_t now_ms
     // position and attitude are two reports: the heading is moved to the position's time, 20 ms of a turn are 20 mrad
     const double dt = double(int32_t(e.boot_ms - t.state().att_boot_ms)) * 1e-3;
     s.x = e.x; s.y = e.y; s.heading = e.heading + double(e.yaw_rate) * dt; s.v = e.speed; s.w = e.yaw_rate;
-    const StickWord* w = t.stick().at(now_ms); s.stands = w && w->stands;
+    s.stands = t.stands().at(now_ms);
     return s;
 }
 

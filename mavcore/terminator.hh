@@ -229,6 +229,7 @@ public:
     Ego ego(uint64_t now_ms) const;
     const ClockMap& clock() const { return clock_; }     // the controller's clock on ours
     const StickReport& stick() const { return stick_; }  // the rider's stick, as the controller sees it
+    const StandsReport& stands() const { return stands_; }
     Link link() const { return link_; }
     Drive drive() const { return drive_; }
     bool ekf_position_ok() const;       // false when the EKF report is stale
@@ -339,6 +340,7 @@ private:
     struct Echo { uint32_t ahead; uint64_t read_ms; };       // ahead: the controller's stamp minus our time of the reading
     ClockMap clock_;
     StickReport stick_;
+    StandsReport stands_;
     std::deque<Echo> echoes_; uint32_t echo_last_ = 0;       // `ahead` falls from the front to the back
     uint64_t conn_ms_ = 0; bool heard_ = false;              // this connection: since when, and a heartbeat has come on it
     uint64_t now_ = 0;

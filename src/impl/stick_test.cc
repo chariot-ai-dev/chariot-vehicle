@@ -8,10 +8,10 @@ using ara::vehicle::stick_now;
 using chair::Driver;
 
 namespace {
-struct W { int ahead = 0, right = 0; bool link = true, button = false, brake = false; unsigned driver = 1, n = 0; bool stands = false; };
+struct W { int ahead = 0, right = 0; bool link = true, button = false, brake = false; unsigned driver = 1, n = 0; };
 uint32_t word(const W& w) {
     return uint32_t(w.ahead + 1024) | uint32_t(w.right + 1024) << 11 | uint32_t(w.link) << 22 | uint32_t(w.button) << 23 |
-           uint32_t(w.brake) << 24 | w.driver << 25 | uint32_t(w.stands) << 28 | w.n << 29;
+           uint32_t(w.brake) << 24 | w.driver << 25 | w.n << 28;
 }
 void send(Bench& b, uint32_t w, uint32_t boot, const char* name = "STICK") {
     mav::NamedValueInt m; m.time_boot_ms = boot; m.value = int32_t(w); std::strncpy(m.name.data(), name, m.name.size()); b.rxm(m);
@@ -24,7 +24,7 @@ bool nothing(const chair::Stick& s, uint64_t now) {
 
 TEST(each_field) {
     Bench b; b.up(); b.at(1100);
-    send(b, {730, -1000, true, true, false, 2, 7});
+    send(b, {730, -1000, true, true, false, 2, 15});
     const auto s = stick_now(b.t, b.now);
     CHECK(s.link && s.button && !s.brake_closed && s.driver == Driver::rider);
     CHECK_NEAR(s.ahead, 0.73, 1e-6); CHECK_NEAR(s.right, -1.0, 1e-6);
@@ -43,8 +43,23 @@ TEST(the_brake_is_known_after_a_restart) {       // this process started later t
     b.at(1120); send(b, {0, 0, false, false, false, 1}); CHECK(b.t.state().brake == Brake::RELEASED);
 }
 TEST(stands) {
-    Bench b; b.up(); b.at(1100); send(b, {0, 0, true, false, true, 1, 3, true}); CHECK(b.t.stick().at(b.now)->stands);
-    b.at(1120); send(b, {0, 0, true, false, true, 1, 4}); CHECK(!b.t.stick().at(b.now)->stands);
+    Bench b; b.up(); b.at(1100); CHECK(!b.t.stands().told() && !b.t.stands().at(b.now));
+    send(b, 1, b.ctl(), "STANDS"); CHECK(b.t.stands().told() && b.t.stands().at(b.now)); CHECK(b.t.stands().at(b.now + 250) && !b.t.stands().at(b.now + 251));
+    const uint32_t old = b.ctl(); b.at(1120); send(b, 0, b.ctl(), "STANDS"); CHECK(!b.t.stands().at(b.now)); send(b, 1, old, "STANDS"); CHECK(!b.t.stands().at(b.now));      // a late one
+    for (uint32_t w : {2u, 3u, 0xffffffffu, 0x80000001u, 0x10000000u}) {
+        b.at(b.now + 20); send(b, 1, b.ctl(), "STANDS"); CHECK(b.t.stands().at(b.now)); b.at(b.now + 20); send(b, w, b.ctl(), "STANDS"); CHECK(!b.t.stands().at(b.now));
+    }
+    b.at(b.now + 20); send(b, 1, b.ctl(), "STAND"); send(b, 1, b.ctl(), "STANDSTILL"); CHECK(!b.t.stands().at(b.now)); CHECK(nothing(stick_now(b.t, b.now), b.now));      // and it is no stick
+}
+TEST(an_older_controller_never_stands) {        // whatever stands in the four bits above the driver
+    Bench b; b.up(); b.at(1100);
+    for (unsigned n = 0; n < 32; ++n) { b.at(b.now + 20); send(b, {0, 0, true, false, n > 15, 1, n & 15}); CHECK(b.t.stick().at(b.now) && !b.t.stands().told() && !b.t.stands().at(b.now)); }
+}
+TEST(one_line_on_each_connection) {
+    mavcore::StandsNotice n; const auto old = [](const char* s) { return s && std::strstr(s, "older") != nullptr; };
+    CHECK(!n.due(false, false, 0) && !n.due(true, false, 1000) && !n.due(true, false, 3999)); CHECK(old(n.due(true, false, 4000)));
+    for (uint64_t t = 4010; t < 20000; t += 10) CHECK(!n.due(true, t > 9000, t));
+    CHECK(!n.due(false, false, 20000)); const char* s = n.due(true, true, 20010); CHECK(s && !old(s)); CHECK(!n.due(true, false, 30000));
 }
 TEST(silence) {
     Bench b; b.up(); CHECK(nothing(stick_now(b.t, b.now), b.now));          // never a word

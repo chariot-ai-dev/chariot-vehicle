@@ -19,6 +19,7 @@ struct MavCtrlState {
     uint32_t ego_tick = 0;
     std::unique_ptr<mavcore::Odometry> odom;
     StickSender stick; uint32_t stick_seq = 0;
+    mavcore::StandsNotice stands;
     int      last_link = -1, last_drive = -1;
 };
 

@@ -564,7 +564,7 @@ void Terminator::forget_vehicle() {
     VehicleState v;                                      // vsysid = 0: telemetry counts again after a heartbeat
     v.mode = vs_.mode; v.armed = vs_.armed;
     v.hb_ms = vs_.hb_ms; v.rx_ms = vs_.rx_ms; v.hb_count = vs_.hb_count;
-    vs_ = v; echoes_.clear(); stick_.forget();
+    vs_ = v; echoes_.clear(); stick_.forget(); stands_.forget();
     for (auto& s : streams_) { s.seen = false; s.requested = false; s.asks = 0; }
 }
 
@@ -664,6 +664,7 @@ void Terminator::handle(const mav::Frame& f) {
             break; }
         case mav::NamedValueInt::ID: {
             const auto m = mav::NamedValueInt::unpack(f.payload);
+            (void)stands_.take(m, rx_now_);
             if (stick_.take(m, rx_now_)) {
                 clock_.stamp(m.time_boot_ms, rx_now_);
                 set_brake(stick_.at(rx_now_)->brake);        // 20 times a second: also known when this process has started after the text

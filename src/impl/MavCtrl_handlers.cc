@@ -91,6 +91,8 @@ void MavCtrl::handle_info(const char* info, MavCtrlState& s) {
     chair::Stick stick;                       // what the hand does, with every report; and that nothing is heard
     if (s.stick.due(t, now, stick)) broadcast_stick_out_stick(chair::to(stick, ++s.stick_seq));
 
+    if (const char* line = s.stands.due(t.link() == mavcore::Link::UP, t.stands().told(), now)) std::fprintf(stderr, "[%s] %s\n", kNodeName, line);
+
     if (now - s.last_state_ms >= s.state_period_ms) {
         s.last_state_ms = now;
         broadcast_state_out_state(state_message(t, now));
