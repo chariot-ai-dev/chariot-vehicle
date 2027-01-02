@@ -88,6 +88,9 @@ void MavCtrl::handle_info(const char* info, MavCtrlState& s) {
         if (s.odom->add(mavcore::odom_sample(t, e, now), pose)) broadcast_pose_out_pose(chair::to(pose));
     }
 
+    chair::Stick stick;                       // what the hand does, with every report; and that nothing is heard
+    if (s.stick.due(t, now, stick)) broadcast_stick_out_stick(chair::to(stick, ++s.stick_seq));
+
     if (now - s.last_state_ms >= s.state_period_ms) {
         s.last_state_ms = now;
         broadcast_state_out_state(state_message(t, now));

@@ -26,6 +26,7 @@ node atomic MavCtrl {
         receiver req_in     requires MavRequestFeed
         sender   ego_out    provides EgoStateFeed
         sender   pose_out   provides PoseOdomFeed     // the same estimate on this computer's clock, without jumps
+        sender   stick_out  provides StickFeed        // the rider's stick, who drives, the parking brake
         sender   state_out  provides MavStateFeed
         sender   health_out provides MavHealthFeed
         sender   event_out  provides MavEventFeed

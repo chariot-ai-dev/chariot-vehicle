@@ -7,6 +7,7 @@
 
 #include "mavcore/odometry.hh"
 #include "mavcore/terminator.hh"
+#include "impl/stick_map.hh"
 
 namespace ara::vehicle {
 
@@ -17,6 +18,7 @@ struct MavCtrlState {
     uint32_t last_pos_boot_ms = 0; bool have_last_pos = false;
     uint32_t ego_tick = 0;
     std::unique_ptr<mavcore::Odometry> odom;
+    StickSender stick; uint32_t stick_seq = 0;
     int      last_link = -1, last_drive = -1;
 };
 

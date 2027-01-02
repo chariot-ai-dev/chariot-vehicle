@@ -1053,6 +1053,29 @@ struct Statustext {
     }
 };
 
+struct NamedValueInt {
+    static constexpr uint32_t ID = 252;
+    static constexpr uint8_t CRC_EXTRA = 44;
+    static constexpr uint8_t LEN = 18;
+    static constexpr uint8_t MIN_LEN = 18;
+    static constexpr const char* NAME = "NAMED_VALUE_INT";
+    uint32_t time_boot_ms = 0;
+    std::array<char, 10> name{};
+    int32_t value = 0;
+    void pack(uint8_t* p) const {
+        std::memcpy(p + 0, &time_boot_ms, 4);
+        std::memcpy(p + 4, &value, 4);
+        std::memcpy(p + 8, name.data(), 10);
+    }
+    static NamedValueInt unpack(const uint8_t* p) {
+        NamedValueInt m;
+        std::memcpy(&m.time_boot_ms, p + 0, 4);
+        std::memcpy(&m.value, p + 4, 4);
+        std::memcpy(m.name.data(), p + 8, 10);
+        return m;
+    }
+};
+
 // every message of the dialect: the parser verifies the checksum of all of them
 struct FrameInfo { uint32_t id; uint8_t crc_extra; uint8_t len; uint8_t min_len; };
 inline constexpr FrameInfo kAll[] = {
@@ -1388,6 +1411,7 @@ inline constexpr MsgInfo kMsgs[] = {
     {147, 154, 54, 36, "BATTERY_STATUS"},
     {148, 178, 78, 60, "AUTOPILOT_VERSION"},
     {193, 71, 26, 22, "EKF_STATUS_REPORT"},
+    {252, 44, 18, 18, "NAMED_VALUE_INT"},
     {253, 83, 54, 51, "STATUSTEXT"},
 };
 

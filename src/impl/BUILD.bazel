@@ -26,8 +26,27 @@ cc_library(
         "@pero_theia//platform/runtime:runtime",
         "//mavcore",
         "//mavcore:odometry",
+        ":stick_map",
         "//signals",
     ],
+)
+
+cc_library(
+    name = "stick_map",
+    hdrs = ["stick_map.hh"],
+    includes = [".."],
+    deps = [
+        "//mavcore",
+        "@chariot_contracts//include/chair",
+    ],
+)
+
+cc_test(
+    name = "stick_test",
+    srcs = ["stick_test.cc", "//mavcore:bench.hh", "//:test/check.hh"],
+    copts = ["-std=c++17", "-Wall", "-Wextra"],
+    linkopts = ["-lutil"],
+    deps = [":stick_map", "//mavcore", "@chariot_contracts//include/chair:convert"],
 )
 
 cc_library(

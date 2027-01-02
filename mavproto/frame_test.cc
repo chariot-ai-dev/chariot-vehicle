@@ -65,6 +65,8 @@ TEST(decode_golden_state_messages) {
     CHECK_EQ(int(t.severity), 6); CHECK(std::string(t.text.data()) == "EKF3 IMU0 is using GPS");
     BatteryStatus b; CHECK(decode(parse(golden::battery_status).at(0), b));
     CHECK_EQ(int(b.voltages[0]), 24500); CHECK_EQ(int(b.battery_remaining), 77);
+    NamedValueInt n; CHECK(decode(parse(golden::named_value_int).at(0), n));
+    CHECK_EQ(n.time_boot_ms, 7000u); CHECK_EQ(n.value, -5); CHECK(std::string(n.name.data()) == "STICK");
 }
 
 TEST(encode_matches_pymavlink_byte_for_byte) {

@@ -1,0 +1,20 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary")
+
+# Takes the chair's processes away while the simulated chair drives (see --help). testonly and private: no image and no product
+# target can depend on it. Static: it is copied to the board and deleted again. For the board without Bazel:
+#   aarch64-linux-gnu-g++ -std=c++17 -O2 -static -pthread -o board_test board_test.cc
+cc_binary(
+    name = "board_test",
+    testonly = True,
+    srcs = ["board_test.cc"],
+    copts = [
+        "-std=c++17",
+        "-Wall",
+        "-Wextra",
+    ],
+    linkopts = [
+        "-static",
+        "-pthread",
+    ],
+    visibility = ["//visibility:private"],
+)

@@ -564,7 +564,7 @@ void Terminator::forget_vehicle() {
     VehicleState v;                                      // vsysid = 0: telemetry counts again after a heartbeat
     v.mode = vs_.mode; v.armed = vs_.armed;
     v.hb_ms = vs_.hb_ms; v.rx_ms = vs_.rx_ms; v.hb_count = vs_.hb_count;
-    vs_ = v; echoes_.clear();
+    vs_ = v; echoes_.clear(); stick_.forget();
     for (auto& s : streams_) { s.seen = false; s.requested = false; s.asks = 0; }
 }
 
@@ -661,6 +661,10 @@ void Terminator::handle(const mav::Frame& f) {
             if (!newer(vs_.have_pos, vs_.pos_boot_ms, m.time_boot_ms)) break;
             vs_.have_pos = true; vs_.pos_boot_ms = m.time_boot_ms; vs_.pos_ms = rx_now_;
             vs_.n = m.x; vs_.e = m.y; vs_.d = m.z; vs_.vn = m.vx; vs_.ve = m.vy; vs_.vd = m.vz;
+            break; }
+        case mav::NamedValueInt::ID: {
+            const auto m = mav::NamedValueInt::unpack(f.payload);
+            if (stick_.take(m, rx_now_)) clock_.stamp(m.time_boot_ms, rx_now_);
             break; }
         case mav::Timesync::ID: {
             const auto m = mav::Timesync::unpack(f.payload);
@@ -969,7 +973,10 @@ Refuse Terminator::engage_blocked() const {
     if (stopping()) return Refuse::STOPPING;
     // HOLD: any other mode is someone else's. GUIDED: only once we got it, at activation
     const bool ours = drive_ == Drive::ENGAGING && guided_acked_ && vs_.mode == GUIDED;
-    if (vs_.mode != HOLD && !ours) return Refuse::MODE;
+    // or the rider's: after a ride ahead he let go of the button and the stick, and the controller went to GUIDED by itself
+    const StickWord* hand = stick_.at(now_);
+    const bool rider = vs_.mode == GUIDED && hand && hand->driver == StickWord::SELF && !hand->brake;
+    if (vs_.mode != HOLD && !ours && !rider) return Refuse::MODE;
     if (other_mode_asked_ && vs_.hb_ms <= other_mode_ms_) return Refuse::MODE;
     if (!vs_.armed) return Refuse::NOT_ARMED;
     if (vs_.system_status >= kStatusCritical) return Refuse::FAILSAFE;

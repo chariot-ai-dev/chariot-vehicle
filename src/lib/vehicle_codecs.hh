@@ -61,6 +61,10 @@ THEIA_DECLARE_REMOTE_CODEC(system_contracts_EgoState)
 #define THEIA_CODEC_system_drive_PoseOdom
 THEIA_DECLARE_REMOTE_CODEC(system_drive_PoseOdom)
 #endif
+#ifndef THEIA_CODEC_system_drive_StickState
+#define THEIA_CODEC_system_drive_StickState
+THEIA_DECLARE_REMOTE_CODEC(system_drive_StickState)
+#endif
 #ifndef THEIA_CODEC_system_mavlink_MavState
 #define THEIA_CODEC_system_mavlink_MavState
 THEIA_DECLARE_REMOTE_CODEC(system_mavlink_MavState)

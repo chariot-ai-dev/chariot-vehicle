@@ -2,11 +2,13 @@ load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
 
 package(default_visibility = ["//visibility:public"])
 
+exports_files(["bench.hh"])
+
 cc_library(
     name = "mavcore",
     linkopts = ["-lm"],
     srcs = ["connector.cc", "terminator.cc", "transport.cc"],
-    hdrs = ["channel.hh", "clock_map.hh", "connector.hh", "params.hh", "terminator.hh", "transport.hh"],
+    hdrs = ["channel.hh", "clock_map.hh", "connector.hh", "params.hh", "stick.hh", "terminator.hh", "transport.hh"],
     copts = ["-std=c++17", "-Wall", "-Wextra"],
     deps = ["//mavproto"],
 )

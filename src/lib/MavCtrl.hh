@@ -49,6 +49,7 @@ using AckermannCmd = system_contracts_AckermannCmd;
 using MavRequestCast = system_mavlink_MavRequestCast;
 using EgoState = system_contracts_EgoState;
 using PoseOdom = system_drive_PoseOdom;
+using StickState = system_drive_StickState;
 using MavState = system_mavlink_MavState;
 using MavHealth = system_mavlink_MavHealth;
 using MavEvent = system_mavlink_MavEvent;
@@ -213,6 +214,8 @@ public:
 
     void broadcast_pose_out_pose(const PoseOdom& msg);
 
+    void broadcast_stick_out_stick(const StickState& msg);
+
     void broadcast_state_out_state(const MavState& msg);
 
     void broadcast_health_out_health(const MavHealth& msg);
@@ -264,6 +267,23 @@ inline void MavCtrl::broadcast_pose_out_pose(const PoseOdom& msg) {
                   "bound its repeated fields / strings smaller, or send it over RDS");
 #endif
     pg_.encode_broadcast_members<PoseOdom>(msg);
+}
+
+inline void MavCtrl::broadcast_stick_out_stick(const StickState& msg) {
+    // Ensure we're monitoring the group (OTP pg:monitor — idempotent), then cast
+    // `msg` to EACH watched member. group identity = msg_type_name<StickState>().
+    // The impl can call pg_members<StickState>() first to skip work when the list
+    // is empty (e.g. logcat stop-tailing) — this default just fans out to all.
+    pg_watch<StickState>();
+    // encode into the thread's pg buffer + cast to each member; a drop is counted,
+    // never silent, and a type too big for the wire does not build (PgClient.hh)
+#ifdef system_drive_StickState_size
+    // nanopb's max encoded size: a type the wire cannot carry does not build
+    static_assert(system_drive_StickState_size <= ::theia::runtime::kMaxPgPayload,
+                  "pg: StickState: nanopb max encoded size > kMaxPgPayload (65000 B): "
+                  "bound its repeated fields / strings smaller, or send it over RDS");
+#endif
+    pg_.encode_broadcast_members<StickState>(msg);
 }
 
 inline void MavCtrl::broadcast_state_out_state(const MavState& msg) {
