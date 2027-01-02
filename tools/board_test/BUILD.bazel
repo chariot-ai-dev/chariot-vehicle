@@ -15,6 +15,7 @@ cc_binary(
     linkopts = [
         "-static",
         "-pthread",
+        "-Wl,--no-gc-sections",  # gold drops a section of the static libc that its notes still name
     ],
     visibility = ["//visibility:private"],
 )
