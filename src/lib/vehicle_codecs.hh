@@ -28,6 +28,7 @@
 
 #include "system/mavlink/mavlink.pb.h"
 #include "system/contracts/contracts.pb.h"
+#include "system/drive/drive.pb.h"
 #include "system/signals/signals.pb.h"
 
 
@@ -55,6 +56,10 @@ THEIA_DECLARE_REMOTE_CODEC(system_mavlink_MavRequestCast)
 #ifndef THEIA_CODEC_system_contracts_EgoState
 #define THEIA_CODEC_system_contracts_EgoState
 THEIA_DECLARE_REMOTE_CODEC(system_contracts_EgoState)
+#endif
+#ifndef THEIA_CODEC_system_drive_PoseOdom
+#define THEIA_CODEC_system_drive_PoseOdom
+THEIA_DECLARE_REMOTE_CODEC(system_drive_PoseOdom)
 #endif
 #ifndef THEIA_CODEC_system_mavlink_MavState
 #define THEIA_CODEC_system_mavlink_MavState

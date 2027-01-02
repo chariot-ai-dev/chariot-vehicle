@@ -35,6 +35,8 @@ cc_library(
         # imported package's proto (this package references its messages).
         "@chariot_contracts//proto/system/contracts:contracts_proto",
         # imported package's proto (this package references its messages).
+        "@chariot_contracts//proto/system/drive:drive_proto",
+        # imported package's proto (this package references its messages).
         "@chariot_contracts//proto/system/mavlink:mavlink_proto",
         # imported package's proto (this package references its messages).
         "@chariot_contracts//proto/system/signals:signals_proto",

@@ -8,6 +8,7 @@ package system.vehicle
 import system.contracts.*
 import system.mavlink.*
 import system.signals.*
+import system.drive.*
 
 // ---- nodes -------------------------------------------------------------------------------------------
 // The terminator. A 10 ms timer runs mavcore::Terminator::tick (heartbeat, link timeouts, the setpoint
@@ -24,6 +25,7 @@ node atomic MavCtrl {
         receiver ack_in     requires AckermannCmdFeed
         receiver req_in     requires MavRequestFeed
         sender   ego_out    provides EgoStateFeed
+        sender   pose_out   provides PoseOdomFeed     // the same estimate on this computer's clock, without jumps
         sender   state_out  provides MavStateFeed
         sender   health_out provides MavHealthFeed
         sender   event_out  provides MavEventFeed

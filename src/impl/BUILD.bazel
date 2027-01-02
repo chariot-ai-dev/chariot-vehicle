@@ -25,6 +25,7 @@ cc_library(
     deps = [
         "@pero_theia//platform/runtime:runtime",
         "//mavcore",
+        "//mavcore:odometry",
         "//signals",
     ],
 )
@@ -49,6 +50,8 @@ cc_library(
     deps = [
         "//src/lib:vehicle_lib",
         "//mavcore",
+        "//mavcore:odometry",
+        "@chariot_contracts//include/chair:convert",
         "//signals",
     ],
 )

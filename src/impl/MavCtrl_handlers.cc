@@ -8,8 +8,10 @@
 
 #include "ParamsConfig.hh"
 #include "TimerService.hh"
+#include "chair/convert.hh"
 #include "impl/mav_hub.hh"
 #include "impl/mav_map.hh"
+#include "mavcore/odom_sample.hh"
 #include "mavcore/params.hh"
 
 namespace ara::vehicle {
@@ -33,6 +35,8 @@ void MavCtrl::init(MavCtrlState& s) {
     mavcore::Config c;
     float hz = 10;
     mavcore::read_params(cfg, c, hz);
+    c.timesync = true;
+    s.odom = std::make_unique<mavcore::Odometry>(uint32_t(now_ms()));      // later than every number this chair has used since its start
     s.state_period_ms = static_cast<uint32_t>(1000.0f / hz);
     const std::string wrong = mavcore::config_error(c);
     if (!wrong.empty())
@@ -80,6 +84,8 @@ void MavCtrl::handle_info(const char* info, MavCtrlState& s) {
     if (e.valid && (!s.have_last_pos || e.boot_ms != s.last_pos_boot_ms)) {
         s.have_last_pos = true; s.last_pos_boot_ms = e.boot_ms;
         broadcast_ego_out_state(ego_message(e, s.ego_tick++, wall_ns()));
+        chair::PoseAt pose;                   // none while the controller's clock is not known: nobody can join an undated pose
+        if (s.odom->add(mavcore::odom_sample(t, e, now), pose)) broadcast_pose_out_pose(chair::to(pose));
     }
 
     if (now - s.last_state_ms >= s.state_period_ms) {
