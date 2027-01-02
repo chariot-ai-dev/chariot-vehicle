@@ -29,6 +29,8 @@ ENUMS = {"MAV_LINK_UP": 2, "MAV_BRAKE_SET": 1, "MAV_BRAKE_RELEASED": 2, "MAV_EV_
          "MAV_REQ_DISARM": 3, "MAV_REQ_ESTOP": 6, "WC_MANUAL": 0, "WC_ENGAGING": 1, "WC_AUTO": 2, "WC_OVERRIDE": 3, "WC_ESTOP": 4,
          "WC_REQ_ENGAGE": 1, "WC_REQ_DISENGAGE": 2, "WC_REQ_RELEASE": 4}
 
+if len(sys.argv) < 2:
+    sys.exit(__doc__)
 have, enums, bad = {}, {}, 0
 for f in sys.argv[1:]:
     text = re.sub(r"//[^\n]*", "", Path(f).read_text())
