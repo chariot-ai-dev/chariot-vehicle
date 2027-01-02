@@ -17,7 +17,7 @@ jobs:
         run: |
           pip install "artheia @ git+https://github.com/perotheia/artheia.git@55de34cc6011b17380978a924659e6c99a804734"
           git clone -q https://github.com/chariot-ai-dev/chariot-contracts.git "$RUNNER_TEMP/contracts"
-          git -C "$RUNNER_TEMP/contracts" checkout -q eda4b67d1723c1d6c4f5f046062a1f7fa3dd1dd3
+          git -C "$RUNNER_TEMP/contracts" checkout -q eb37c06ff45a1d1268bb5b9d3bdbfb7aa06b28c8
           tools/gen_code.sh "$RUNNER_TEMP/contracts" --check
       - name: mav_msgs.hh is what the pinned MAVLink definitions give
         run: |
