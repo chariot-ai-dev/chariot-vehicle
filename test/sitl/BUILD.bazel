@@ -5,5 +5,5 @@ cc_binary(
     name = "sitl_test",
     srcs = ["sitl_test.cc"],
     copts = ["-std=c++17", "-Wall", "-Wextra"],
-    deps = ["//mavcore"],
+    deps = ["//mavcore", "//mavcore:odometry"],
 )

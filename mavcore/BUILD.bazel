@@ -6,9 +6,26 @@ cc_library(
     name = "mavcore",
     linkopts = ["-lm"],
     srcs = ["connector.cc", "terminator.cc", "transport.cc"],
-    hdrs = ["channel.hh", "connector.hh", "params.hh", "terminator.hh", "transport.hh"],
+    hdrs = ["channel.hh", "clock_map.hh", "connector.hh", "params.hh", "terminator.hh", "transport.hh"],
     copts = ["-std=c++17", "-Wall", "-Wextra"],
     deps = ["//mavproto"],
+)
+
+# The pose for system.drive: the controller's estimate without its jumps.
+cc_library(
+    name = "odometry",
+    hdrs = ["odom_sample.hh", "odometry.hh"],
+    deps = [
+        ":mavcore",
+        "@chariot_contracts//include/chair",
+    ],
+)
+
+cc_test(
+    name = "pose_test",
+    srcs = ["pose_test.cc", "//:test/check.hh"],
+    copts = ["-std=c++17", "-Wall", "-Wextra"],
+    deps = [":mavcore", ":odometry"],
 )
 
 cc_test(

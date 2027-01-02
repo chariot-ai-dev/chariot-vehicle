@@ -62,6 +62,20 @@ Only heartbeats of system 1, component 1, a rover or boat, count as the autopilo
 
 `MavState` marks what is unknown: numbers are NaN, `battery_pct` is -1, the mode is "UNKNOWN". `samples` says which reports have come on this connection and the `*_age_ms` fields how old each is. `EgoState` goes out only while position and attitude are fresh and of the same moment.
 
+### The dated pose
+
+`PoseOdom` (`system.drive`) goes out beside every `EgoState`: the same estimate, on this computer's `CLOCK_MONOTONIC` and without jumps.
+
+- **Clock** (`mavcore/clock_map.hh`). The connector asks with `TIMESYNC`, five times quickly and then once a second, behind everything else it
+  sends. Question and answer, and every dated report, bound the offset between the two clocks from both sides; `clock_err_ms` is half
+  of what is left open. A controller that does not answer leaves one side open: its shortest delay is then assumed to be 30 ms at most. No
+  rule of this connector depends on it.
+- **Epoch.** A controller that started again, or 0.5 s without a position, begins a new odometry frame. So does a start of this process.
+- **Jumps** (`mavcore/odometry.hh`). From sample to sample the pose goes the way speed and turn rate explain, and up to 0.10 m/s and 0.05 rad/s
+  of correction. The rest stays in the offset between the frames and grows `sigma_xy` and `sigma_heading` for a second. The fixed
+  part of both is assumed, not measured.
+- Without a position there is no pose, and while the clock is not known there is none either.
+
 ## The controller's side
 
 Figures that the connector and the chair's firmware must agree on. Whoever changes one changes both. The controller's age limit is the

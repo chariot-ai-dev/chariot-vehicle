@@ -285,7 +285,7 @@ bool Terminator::next(bool all) {
         }
     }
     // 4. the setpoint
-    if (drive_ != Drive::ACTIVE || (sp_sent_ && age(last_sp_tx_) < cfg_.setpoint_period_ms)) return false;
+    if (drive_ != Drive::ACTIVE || (sp_sent_ && age(last_sp_tx_) < cfg_.setpoint_period_ms)) return ask_clock();
     float v = 0, w = 0;                                // engaged, no command yet
     if (have_cmd_) {
         const float dt = sp_sent_ ? float(std::min<uint64_t>(age(last_sp_tx_), 200)) * 1e-3f : 0.0f;
@@ -295,6 +295,15 @@ bool Terminator::next(bool all) {
     build_setpoint(Frame::SETPOINT, v, w, have_cmd_ ? cmd_ms_ : now_);
     if (have_cmd_) out_.expires = std::min(out_.expires, cmd_ms_ + cfg_.cmd_fresh_ms);
     out_.id = drive_id_;
+    return true;
+}
+
+// 5. a question for the controller's clock: no rule here depends on the answer
+bool Terminator::ask_clock() {
+    if (!cfg_.timesync || link_ == Link::DOWN || !clock_.due(now_)) return false;
+    mav::Timesync m;
+    m.ts1 = clock_.ask(now_);
+    build(Frame::CLOCK, m);
     return true;
 }
 
@@ -345,7 +354,7 @@ void Terminator::refused() {                           // by the kernel: not sen
         bool interval = false;
         for (Slot& s : slots_) if (s.id == out_.id) { s.not_before = again; interval = s.command == kCmdMsgInterval; }
         if (interval) for (Slot& s : slots_) if (s.command == kCmdMsgInterval) s.not_before = again;
-    } else { last_sp_tx_ = now_; sp_sent_ = true; }
+    } else if (out_.what != Frame::CLOCK) { last_sp_tx_ = now_; sp_sent_ = true; }      // CLOCK: ask() waits by itself
     out_.what = Frame::NONE;
 }
 
@@ -639,6 +648,7 @@ void Terminator::handle(const mav::Frame& f) {
             const auto m = mav::Attitude::unpack(f.payload);
             if (!std::isfinite(m.roll + m.pitch + m.yaw + m.rollspeed + m.pitchspeed + m.yawspeed)) break;
             echo(m.time_boot_ms);
+            clock_.stamp(m.time_boot_ms, rx_now_);
             if (!newer(vs_.have_att, vs_.att_boot_ms, m.time_boot_ms)) break;
             vs_.have_att = true; vs_.att_boot_ms = m.time_boot_ms; vs_.att_ms = rx_now_;
             vs_.roll = m.roll; vs_.pitch = m.pitch; vs_.yaw = m.yaw;
@@ -647,9 +657,14 @@ void Terminator::handle(const mav::Frame& f) {
         case mav::LocalPositionNed::ID: {
             const auto m = mav::LocalPositionNed::unpack(f.payload);
             if (!std::isfinite(m.x + m.y + m.z + m.vx + m.vy + m.vz)) break;
+            clock_.stamp(m.time_boot_ms, rx_now_);
             if (!newer(vs_.have_pos, vs_.pos_boot_ms, m.time_boot_ms)) break;
             vs_.have_pos = true; vs_.pos_boot_ms = m.time_boot_ms; vs_.pos_ms = rx_now_;
             vs_.n = m.x; vs_.e = m.y; vs_.d = m.z; vs_.vn = m.vx; vs_.ve = m.vy; vs_.vd = m.vz;
+            break; }
+        case mav::Timesync::ID: {
+            const auto m = mav::Timesync::unpack(f.payload);
+            clock_.answer(m.tc1, m.ts1, rx_now_);
             break; }
         case mav::GlobalPositionInt::ID: {
             const auto m = mav::GlobalPositionInt::unpack(f.payload);

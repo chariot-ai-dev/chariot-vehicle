@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "mavcore/connector.hh"
+#include "mavcore/odom_sample.hh"
 
 using namespace mavcore;
 
@@ -45,6 +46,17 @@ struct Rig {
     Terminator t;
     uint32_t seq = 0;
     bool verbose = false;
+    // the dated pose, as MavCtrl makes it: one per position sample
+    Odometry odom{1}; chair::PoseAt pose; uint32_t last_boot = 0; int poses = 0; double longest = 0, oldest = 0, worst_clock = 0, future = 0;
+    void dated() {
+        const uint64_t now = now_ms(); const Ego e = t.ego(now);
+        if (!e.valid || e.boot_ms == last_boot) return;
+        last_boot = e.boot_ms; chair::PoseAt p;
+        if (!odom.add(odom_sample(t, e, now), p)) return;
+        const double old = double(now_ms()) - double(p.t_ns) * 1e-6;
+        if (poses++ && p.epoch == pose.epoch) longest = std::fmax(longest, std::hypot(p.p.x - pose.p.x, p.p.y - pose.p.y));
+        oldest = std::fmax(oldest, old); future = std::fmin(future, old); worst_clock = std::fmax(worst_clock, double(p.clock_err_ms)); pose = p;
+    }
     explicit Rig(Config c)
         : t(c, link.channel(),
             [this](const Event& e) {
@@ -70,6 +82,7 @@ struct Rig {
             link.service(t, false);
             if (each) each();
             link.service(t, true);
+            dated();
         }
     }
     bool until(const std::function<bool()>& pred, uint64_t timeout_ms, const std::function<void()>& each = {}) {
@@ -115,7 +128,7 @@ int main(int argc, char** argv) {
         else if (a == "-v") verbose = true;
     }
     g_t0 = now_ms();
-    Config cfg; cfg.v_max = 1.5f; cfg.omega_max = 1.0f;
+    Config cfg; cfg.v_max = 1.5f; cfg.omega_max = 1.0f; cfg.timesync = true;
     Rig g(cfg); g.verbose = verbose;
     std::string err;
     bool opened = false;
@@ -163,7 +176,8 @@ int main(int argc, char** argv) {
 
     // 3. guided velocity out
     step("engage: GUIDED, commands flow", g.engage(), mode_name(vs.mode));
-    Ego e0 = g.t.ego(now_ms());
+    step("the controller answers TIMESYNC", g.t.clock().asked_back() && g.t.clock().epoch() == 0, fmt("%d poses, clock error at most %.1f ms, slips %u", g.poses, g.worst_clock, g.t.clock().slips()));
+    Ego e0 = g.t.ego(now_ms()); const chair::PoseAt p0 = g.pose; g.longest = g.oldest = g.future = g.worst_clock = 0; g.poses = 0;
     g.drive(1.0f, 0, 8000);
     Ego e1 = g.t.ego(now_ms());
     const double dist = std::hypot(e1.x - e0.x, e1.y - e0.y);
@@ -191,6 +205,13 @@ int main(int argc, char** argv) {
     Ego e5 = g.t.ego(now_ms());
     step("turn in place 0.5 rad/s (skid steer)", e5.yaw_rate > 0.25 && std::fabs(e5.speed) < 0.2,
          fmt("yaw rate %.2f speed %.2f", e5.yaw_rate, e5.speed));
+
+    {
+        const double own = std::hypot(g.pose.p.x - p0.p.x, g.pose.p.y - p0.p.y), ekf = std::hypot(e5.x - e0.x, e5.y - e0.y);
+        step("dated poses: one frame, no jump, none from the future", g.pose.epoch == p0.epoch && g.longest < 0.12 && g.future > -5 && g.poses > 500,
+             fmt("%d poses, longest step %.3f m, age %.0f to %.0f ms, clock error at most %.1f ms, slips %u", g.poses, g.longest, g.future, g.oldest, g.worst_clock, g.t.clock().slips()));
+        step("... and the way is the estimate's", std::fabs(own - ekf) < 0.5 + 0.1 * ekf, fmt("%.2f m, estimate %.2f m; held back %.2f m, %.3f rad", own, ekf, g.odom.held_m(), g.odom.held_rad()));
+    }
 
     // 4. rule 1: the command stops
     g.drive(1.0f, 0, 4000);

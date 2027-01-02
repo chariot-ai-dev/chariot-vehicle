@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "mavcore/channel.hh"
+#include "mavcore/clock_map.hh"
 #include "mavproto/mav_frame.hh"
 
 namespace mavcore {
@@ -115,6 +116,7 @@ struct Config {
     // requested stream rates, Hz (0 = not requested). ArduRover's loop is 50 Hz: it refuses 50 Hz streams.
     float hz_attitude = 25, hz_local_pos = 25, hz_global_pos = 10, hz_gps = 5, hz_ekf = 5,
           hz_sys = 2, hz_battery = 1, hz_rc = 10, hz_servo = 10;
+    bool timesync = false;           // ask the controller for its clock (clock_map.hh): five times quickly, then once a second
     std::string error;               // set by whoever read the values and could not (params.hh)
 };
 // Empty, or the first value that cannot be used. A terminator with such a config runs on the defaults, shows
@@ -224,6 +226,7 @@ public:
     const VehicleState& state() const { return vs_; }
     Health health(uint64_t now_ms) const;
     Ego ego(uint64_t now_ms) const;
+    const ClockMap& clock() const { return clock_; }     // the controller's clock on ours
     Link link() const { return link_; }
     Drive drive() const { return drive_; }
     bool ekf_position_ok() const;       // false when the EKF report is stale
@@ -259,7 +262,7 @@ private:
     };
     // What dispatch() writes, or has begun to write.
     struct Frame {
-        enum What : uint8_t { NONE, STOP, ZERO, HEARTBEAT, REQUEST, SETPOINT } what = NONE;
+        enum What : uint8_t { NONE, STOP, ZERO, HEARTBEAT, REQUEST, SETPOINT, CLOCK } what = NONE;
         size_t stop = 0; uint64_t id = 0, expires = 0; float v = 0, w = 0; bool spoilt = false;
         uint8_t buf[mav::kMaxFrame]; size_t n = 0;
     };
@@ -276,6 +279,7 @@ private:
     // the one writer
     void dispatch(bool all);
     bool next(bool all);               // what leaves now, into out_; false: nothing
+    bool ask_clock();                  // the last in the row: everything else goes before it
     void look();                       // the clock, and what has expired or changed by it
     enum class Go : uint8_t { YES, WAIT, NO };       // WAIT: what has been received comes first. NO: it is not right any more
     Go judge();                        // out_, immediately before every write(), its first one or a later one
@@ -330,6 +334,7 @@ private:
     std::vector<Mark> marks_;                     // when the bytes up to `end` were read, for what the parser still holds
     VehicleState vs_;
     struct Echo { uint32_t ahead; uint64_t read_ms; };       // ahead: the controller's stamp minus our time of the reading
+    ClockMap clock_;
     std::deque<Echo> echoes_; uint32_t echo_last_ = 0;       // `ahead` falls from the front to the back
     uint64_t conn_ms_ = 0; bool heard_ = false;              // this connection: since when, and a heartbeat has come on it
     uint64_t now_ = 0;
