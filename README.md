@@ -76,6 +76,14 @@ Only heartbeats of system 1, component 1, a rover or boat, count as the autopilo
   part of both is assumed, not measured.
 - Without a position there is no pose, and while the clock is not known there is none either.
 
+### The rider's stick
+
+`StickState` (`system.drive`) is what the controller says about the stick: link, button, deflection, who drives and whether the parking brake is closed. The controller sends it as `NAMED_VALUE_INT "STICK"`, one word of 32 bits (`mavcore/stick.hh`), 20 times a second and at every change. `MavCtrl` sends each report on, and 10 times a second says so if nothing is heard.
+
+- 250 ms without a word, a word that cannot be, or a controller clock that is not known yet: no link, brake closed, driver unknown. Never the last good value.
+- With the one button the rider can start self-driving himself; the controller is then in GUIDED before anyone here asked. `engage` takes that over, and only while the word is fresh, says "self" and the brake is open. Every other GUIDED is refused as before.
+- After the rider took over, the drive here is `YIELDED`. The arbiter must release and engage again when the driver becomes "self", within 5 s, or the controller stops.
+
 ## The controller's side
 
 Figures that the connector and the chair's firmware must agree on. Whoever changes one changes both. The controller's age limit is the
