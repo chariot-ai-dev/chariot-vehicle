@@ -192,7 +192,7 @@ struct Health {                     // system.mavlink.MavHealth
         }
     }
 };
-constexpr uint32_t kLinkUp = 2;
+constexpr uint32_t kLinkUp = 2, kDriveYielded = 4;
 
 struct Event {                      // system.mavlink.MavEvent
     static constexpr const char* kName = "system_mavlink_MavEvent";
@@ -1025,7 +1025,7 @@ private:
     Reply arbiter(int kind, double timeout = 3) {   // 1 ENGAGE, 2 DISENGAGE, 4 RELEASE
         return ask(kWcArbiter, "system_wc_WcRequest", "system_wc_WcReply", Out().u(1, uint64_t(kind)).s(2, "board_test").b, timeout, 2);
     }
-    Reply connector(int kind, uint32_t mode = 0, double timeout = 3) {      // 1 SET_MODE, 2 ARM, 3 DISARM, 6 ESTOP
+    Reply connector(int kind, uint32_t mode = 0, double timeout = 3) {      // 1 SET_MODE, 2 ARM, 3 DISARM, 6 ESTOP, 7 RELEASE
         return ask(kMavCtrl, "system_mavlink_MavRequest", "system_mavlink_MavReply", Out().u(1, uint64_t(kind)).u(2, mode).s(3, "board_test").b, timeout, 2);
     }
 
@@ -1033,6 +1033,10 @@ private:
     // As the person with the radio: armed, in HOLD, at rest, then the release switch off, on and off
     void release() {
         if (state().mode != kHold) connector(1, kHold);
+        // The brake ended the last drive: the connector may have seen it before the arbiter asked for the end, and a yield stays
+        // until somebody releases it. An e-stop is not released here: that takes `stop --release`.
+        const auto h = t_.health.last(1);
+        if (h && h->drive == kDriveYielded) connector(7);
         bool ok = wait([&] { return state().mode == kHold && standing(); }, 8);
         const double t0 = mono();
         std::string why;
