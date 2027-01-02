@@ -8,10 +8,10 @@ using ara::vehicle::stick_now;
 using chair::Driver;
 
 namespace {
-struct W { int ahead = 0, right = 0; bool link = true, button = false, brake = false; unsigned driver = 1, n = 0; };
+struct W { int ahead = 0, right = 0; bool link = true, button = false, brake = false; unsigned driver = 1, n = 0; bool stands = false; };
 uint32_t word(const W& w) {
     return uint32_t(w.ahead + 1024) | uint32_t(w.right + 1024) << 11 | uint32_t(w.link) << 22 | uint32_t(w.button) << 23 |
-           uint32_t(w.brake) << 24 | w.driver << 25 | w.n << 28;
+           uint32_t(w.brake) << 24 | w.driver << 25 | uint32_t(w.stands) << 28 | w.n << 29;
 }
 void send(Bench& b, uint32_t w, uint32_t boot, const char* name = "STICK") {
     mav::NamedValueInt m; m.time_boot_ms = boot; m.value = int32_t(w); std::strncpy(m.name.data(), name, m.name.size()); b.rxm(m);
@@ -24,7 +24,7 @@ bool nothing(const chair::Stick& s, uint64_t now) {
 
 TEST(each_field) {
     Bench b; b.up(); b.at(1100);
-    send(b, {730, -1000, true, true, false, 2, 15});
+    send(b, {730, -1000, true, true, false, 2, 7});
     const auto s = stick_now(b.t, b.now);
     CHECK(s.link && s.button && !s.brake_closed && s.driver == Driver::rider);
     CHECK_NEAR(s.ahead, 0.73, 1e-6); CHECK_NEAR(s.right, -1.0, 1e-6);
@@ -37,6 +37,14 @@ TEST(each_field) {
 TEST(no_stick_in_the_controller) {      // the driver and the brake are told all the same
     Bench b; b.up(); b.at(1100); send(b, {0, 0, false, false, false, 4});
     const auto s = stick_now(b.t, b.now); CHECK(!s.link && !s.button && s.driver == Driver::self && !s.brake_closed);
+}
+TEST(the_brake_is_known_after_a_restart) {       // this process started later than the controller's text
+    Bench b; b.up(); CHECK(b.t.state().brake == Brake::UNKNOWN); b.at(1100); send(b, {0, 0, false, false, true, 1}); CHECK(b.t.state().brake == Brake::SET);
+    b.at(1120); send(b, {0, 0, false, false, false, 1}); CHECK(b.t.state().brake == Brake::RELEASED);
+}
+TEST(stands) {
+    Bench b; b.up(); b.at(1100); send(b, {0, 0, true, false, true, 1, 3, true}); CHECK(b.t.stick().at(b.now)->stands);
+    b.at(1120); send(b, {0, 0, true, false, true, 1, 4}); CHECK(!b.t.stick().at(b.now)->stands);
 }
 TEST(silence) {
     Bench b; b.up(); CHECK(nothing(stick_now(b.t, b.now), b.now));          // never a word

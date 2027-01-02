@@ -303,6 +303,7 @@ private:
     bool zero_wanted() const;
     void stop_evidence();              // on a heartbeat
     void release_needed();
+    void set_brake(bool set);
     void late_stops();                 // unanswered ones become an event, once
     // requests
     void withdraw(const Slot& s, Refuse why, const char* text);   // its event, if it never left; the caller erases it

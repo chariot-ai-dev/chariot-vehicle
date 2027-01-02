@@ -1,7 +1,7 @@
 // stick.hh: the rider's stick as the controller reports it: NAMED_VALUE_INT "STICK", 20 times a second and with every change.
 // One 32-bit word, so that all of it is of one moment. From the lowest bit on:
 //   11 bits ahead + 1024, 11 bits right + 1024 (0.1 %; + = ahead, + = to the right, in reverse too), 1 link, 1 button,
-//   1 parking brake, 3 driver, 4 running number.
+//   1 parking brake, 3 driver, 1 the chair stands, 3 running number.
 // The controller decides what button and push mean (who drives); this only carries it. Pure: time is given in.
 #pragma once
 #include <cstdint>
@@ -15,6 +15,7 @@ struct StickWord {
     enum Driver : uint8_t { UNKNOWN, NOBODY, RIDER, HELPER, SELF };
     bool   link = false;                             // the controller hears a stick without a fault
     bool   button = false, brake = true;
+    bool   stands = false;                           // nothing is commanded, the IMU is still, the GPS agrees
     float  ahead = 0, right = 0;                     // -1 .. 1
     Driver driver = UNKNOWN;
 
@@ -23,7 +24,7 @@ struct StickWord {
         const int a = int(w & 2047) - 1024, r = int(w >> 11 & 2047) - 1024;
         const uint32_t d = w >> 25 & 7;
         if (a < -1000 || a > 1000 || r < -1000 || r > 1000 || d > SELF) return false;     // the word 0, too
-        s.link = w >> 22 & 1; s.button = w >> 23 & 1; s.brake = w >> 24 & 1; s.driver = Driver(d);
+        s.link = w >> 22 & 1; s.button = w >> 23 & 1; s.brake = w >> 24 & 1; s.driver = Driver(d); s.stands = w >> 28 & 1;
         if (!s.link && (s.button || a || r)) return false;
         s.ahead = float(a) * 1e-3f; s.right = float(r) * 1e-3f;
         return true;

@@ -664,7 +664,10 @@ void Terminator::handle(const mav::Frame& f) {
             break; }
         case mav::NamedValueInt::ID: {
             const auto m = mav::NamedValueInt::unpack(f.payload);
-            if (stick_.take(m, rx_now_)) clock_.stamp(m.time_boot_ms, rx_now_);
+            if (stick_.take(m, rx_now_)) {
+                clock_.stamp(m.time_boot_ms, rx_now_);
+                set_brake(stick_.at(rx_now_)->brake);        // 20 times a second: also known when this process has started after the text
+            }
             break; }
         case mav::Timesync::ID: {
             const auto m = mav::Timesync::unpack(f.payload);
@@ -758,14 +761,18 @@ void Terminator::handle(const mav::Frame& f) {
             const auto m = mav::Statustext::unpack(f.payload);
             std::string t(m.text.data(), strnlen(m.text.data(), m.text.size()));
             const bool set = t.rfind("Parking brake ON", 0) == 0 || t.rfind("Parking brake set", 0) == 0;
-            const bool news = set && vs_.brake != Brake::SET;
-            if (set) vs_.brake = Brake::SET;
-            else if (t.rfind("Parking brake released", 0) == 0) vs_.brake = Brake::RELEASED;
+            const bool released = t.rfind("Parking brake released", 0) == 0;
             emit(Ev::STATUSTEXT, 0, m.severity, std::move(t));
-            if (news) release_needed();
+            if (set || released) set_brake(set);
             break; }
         default: break;
     }
+}
+
+void Terminator::set_brake(bool set) {
+    const bool news = set && vs_.brake != Brake::SET;
+    vs_.brake = set ? Brake::SET : Brake::RELEASED;
+    if (news) release_needed();
 }
 
 void Terminator::release_needed() {
