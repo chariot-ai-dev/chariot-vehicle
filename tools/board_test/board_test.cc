@@ -732,7 +732,7 @@ public:
         bool ok = wait([&] { return up(); }, 15);
         const auto m = t_.state.last(1);
         step("link up, disarmed, nobody drives", ok && m && !m->armed && (mode() == WC_MANUAL || mode() == WC_OVERRIDE), now());
-        if (a_.what == "kills") step("the true state comes, and it stands", wait([&] { return truth_.last(0.2) && standing(); }, 3), speeds());
+        if (a_.what == "kills") step("the true state comes, and it stands", wait([&] { return truth_.last(0.2) && standing(); }, 3), [&] { return speeds(); });
         const double t0 = mono();
         open_radio();
         blind_ = false;
@@ -750,7 +750,7 @@ public:
         } else {
             release();
             connector(1, kManual);
-            step("MANUAL", wait([&] { return state().mode == kManual; }, 3), now());
+            step("MANUAL", wait([&] { return state().mode == kManual; }, 3), [&] { return now(); });
             // A curve at more than 1 m/s: the filter compares the turn of the measured speed with the gyros. Straight on, or slower,
             // it never finds the heading.
             radio->throttle = 1900; radio->steer = 1650;
@@ -779,7 +779,7 @@ public:
         for (const auto& l : t_.lamps.since(t0)) if (lamp.empty() && l.second.stop && l.second.why.find("slows") != std::string::npos) lamp = l.second.why;
         step("the stop lamp came on before the end", !lamp.empty(), lamp);
         arbiter(2);
-        step("disengaged: HOLD", wait([&] { return state().mode == kHold; }, 3), now());
+        step("disengaged: HOLD", wait([&] { return state().mode == kHold; }, 3), [&] { return now(); });
     }
 
     void kills() {
@@ -791,7 +791,7 @@ public:
         bool still = stands(t, "motion killed");
         bool back = restarted("motion", motion);
         step("motion killed: HOLD by the connector, stands", hold && still && back, text("HOLD after %.2f s; %s", h, result_.c_str()));
-        step("it does not go on by itself", wait([&] { return mode() == WC_MANUAL; }, 5) && quiet(), crept());
+        step("it does not go on by itself", wait([&] { return mode() == WC_MANUAL; }, 5) && quiet(), [&] { return crept(); });
 
         drive(60);
         blind_ = true;                              // nobody tells the state until the process is back
@@ -801,7 +801,7 @@ public:
         back = restarted("vehicle", vehicle) && wait([&] { return up() && is_stopped(); }, 20);
         step("connector killed: the controller stops it", still && back, result_ + text("; seen in HOLD, disarmed after %.1f s", mono() - t));
         blind_ = false;
-        step("it does not go on by itself", quiet() && !state().armed, crept());
+        step("it does not go on by itself", quiet() && !state().armed, [&] { return crept(); });
         const Reply r = arbiter(1);
         step("engage is refused until a person releases", !r.ok, r.reason);
         released_by_person();
@@ -815,7 +815,7 @@ public:
         for (const auto& p : truth_.since(t)) slow = std::min(slow, std::fabs(p.second.v));
         step("signals killed: the drive goes on", back && slow > 0.5 && mode() == WC_AUTO && t_.lamps.last(0.5), text("slowest %.2f m/s", slow));
         arbiter(2);
-        step("disengaged: stands in HOLD", wait([&] { return state().mode == kHold && standing(); }, 8), text("after %.1f s", took_));
+        step("disengaged: stands in HOLD", wait([&] { return state().mode == kHold && standing(); }, 8), [&] { return text("after %.1f s", took_); });
 
         drive(60);
         blind_ = lonely_ = true;
@@ -824,6 +824,7 @@ public:
         t = mono();
         still = stands(t, "Linux silent");
         keeper_.thaw();
+        radio->good = mono();
         radio->on = true;
         step("Linux silent, the radio too: it stands", still, result_);
         again("it is there again");
@@ -898,6 +899,8 @@ private:
         return false;
     }
 
+    // With a wait inside: what is said about it must be made after it
+    void step(const char* name, bool ok, const std::function<std::string()>& detail) { step(name, ok, detail()); }
     void step(const char* name, bool ok, const std::string& detail = "") {
         printf("%s  %-50s %s\n", ok ? "PASS" : "FAIL", name, detail.c_str());
         if (!ok) { failed++; throw Stop{"failed step"}; }
