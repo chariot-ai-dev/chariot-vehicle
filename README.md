@@ -80,6 +80,8 @@ Only heartbeats of system 1, component 1, a rover or boat, count as the autopilo
 
 `StickState` (`system.drive`) is what the controller says about the stick: link, button, deflection, who drives and whether the parking brake is closed. The controller sends it as `NAMED_VALUE_INT "STICK"`, one word of 32 bits (`mavcore/stick.hh`), 20 times a second and at every change. `MavCtrl` sends each report on, and 10 times a second says so if nothing is heard.
 
+- Whether the chair stands comes as `NAMED_VALUE_INT "STANDS"`, 0 or 1. While it does, `PoseOdom` keeps its place and reports speed 0; when the chair moves again it goes on from there without a jump. How the controller decides it, and what it cannot see, is in the firmware's `AP_HAL_Zephyr/README.md`. Older firmware does not send it: `PoseOdom` then follows the estimate as before, and the log says so once on each connection.
+- The state of the parking brake comes from every such word, so it is right again at once after this connector restarts.
 - 250 ms without a word, a word that cannot be, or a controller clock that is not known yet: no link, brake closed, driver unknown. Never the last good value.
 - With the one button the rider can start self-driving himself; the controller is then in GUIDED before anyone here asked. `engage` takes that over, and only while the word is fresh, says "self" and the brake is open. Every other GUIDED is refused as before.
 - After the rider took over, the drive here is `YIELDED`. The arbiter must release and engage again when the driver becomes "self", within 5 s, or the controller stops.

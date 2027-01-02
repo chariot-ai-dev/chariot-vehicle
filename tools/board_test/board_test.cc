@@ -192,7 +192,7 @@ struct Health {                     // system.mavlink.MavHealth
         }
     }
 };
-constexpr uint32_t kLinkUp = 2;
+constexpr uint32_t kLinkUp = 2, kDriveYielded = 4;
 
 struct Event {                      // system.mavlink.MavEvent
     static constexpr const char* kName = "system_mavlink_MavEvent";
@@ -337,7 +337,10 @@ public:
             if (pid > 0) frozen.push_back(pid); else thaw(frozen);
         }
         thaw(frozen);               // this is the end of the other one, whatever it was
-        if (endpoint >= 0) ioctl(endpoint, RPMSG_DESTROY_EPT_IOCTL);
+        if (endpoint >= 0) {
+            if (write(endpoint, "bye", 3) < 0) {}   // else the firmware sends for another second, and the kernel logs each packet
+            ioctl(endpoint, RPMSG_DESTROY_EPT_IOCTL);
+        }
         _exit(0);
     }
     void freeze(const std::vector<int>& pids) {
@@ -423,7 +426,8 @@ int open_sim_state(const std::string& channel, std::string& why) {
 }
 
 void read_sim_state(int fd, Box<Truth>& box) {
-    for (;;) {
+    for (double said = 0;;) {
+        if (mono() - said > 0.25) { said = mono(); if (write(fd, "hello", 5) < 0) {} }      // one that is silent for a second gets nothing more
         pollfd p = {fd, POLLIN, 0};
         SimState s;
         if (poll(&p, 1, 1000) > 0 && read(fd, &s, sizeof s) == ssize_t(sizeof s) && s.magic == kSimMagic && s.version == 1)
@@ -448,7 +452,7 @@ void ask_simulator(int port, Box<Truth>& box) {
         if (n <= 0) continue;
         b[n] = 0;
         const auto num = [&](const char* key) { const char* k = strstr(b, key); return k ? atof(k + strlen(key)) : NAN; };
-        const double lat = num("\"lat\":"), lon = num("\"lon\":"), v = num("\"speed\":");
+        const double lat = num("\"lat\":"), lon = num("\"lon\":"), v = num("\"ahead\":");
         if (std::isnan(lat + lon + v)) continue;
         if (lat0 == 0) lat0 = lat, lon0 = lon;
         box.put({(lon - lon0) * 111319.5 * std::cos(lat0 * M_PI / 180), (lat - lat0) * 111319.5, v});
@@ -775,6 +779,9 @@ public:
         // 10 m on a circle of 5 m: 115 degrees
         step("10 m with a bend, and it stops at the end", stood && st.done && way > 9.5 && way < 10 + kLate && turn > 80 && turn < 130,
              text("%.2f m, so %.2f m past the end; turned %.0f degrees; %s", way, way - 10, turn, now().c_str()));
+        double back = 0;
+        for (const auto& p : truth_.since(t0)) back = std::min(back, p.second.v);
+        if (truth_.last(1)) step("it never drives back", back > -0.01, text("slowest %.3f m/s", back));
         std::string lamp;
         for (const auto& l : t_.lamps.since(t0)) if (lamp.empty() && l.second.stop && l.second.why.find("slows") != std::string::npos) lamp = l.second.why;
         step("the stop lamp came on before the end", !lamp.empty(), lamp);
@@ -1018,7 +1025,7 @@ private:
     Reply arbiter(int kind, double timeout = 3) {   // 1 ENGAGE, 2 DISENGAGE, 4 RELEASE
         return ask(kWcArbiter, "system_wc_WcRequest", "system_wc_WcReply", Out().u(1, uint64_t(kind)).s(2, "board_test").b, timeout, 2);
     }
-    Reply connector(int kind, uint32_t mode = 0, double timeout = 3) {      // 1 SET_MODE, 2 ARM, 3 DISARM, 6 ESTOP
+    Reply connector(int kind, uint32_t mode = 0, double timeout = 3) {      // 1 SET_MODE, 2 ARM, 3 DISARM, 6 ESTOP, 7 RELEASE
         return ask(kMavCtrl, "system_mavlink_MavRequest", "system_mavlink_MavReply", Out().u(1, uint64_t(kind)).u(2, mode).s(3, "board_test").b, timeout, 2);
     }
 
@@ -1026,6 +1033,10 @@ private:
     // As the person with the radio: armed, in HOLD, at rest, then the release switch off, on and off
     void release() {
         if (state().mode != kHold) connector(1, kHold);
+        // The brake ended the last drive: the connector may have seen it before the arbiter asked for the end, and a yield stays
+        // until somebody releases it. An e-stop is not released here: that takes `stop --release`.
+        const auto h = t_.health.last(1);
+        if (h && h->drive == kDriveYielded) connector(7);
         bool ok = wait([&] { return state().mode == kHold && standing(); }, 8);
         const double t0 = mono();
         std::string why;

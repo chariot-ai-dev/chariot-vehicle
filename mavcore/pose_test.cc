@@ -110,6 +110,15 @@ TEST(another_frame) {
     Run r; r.go(1, 0, 1); r.t += 0.7; r.go(1, 0, 0.04); CHECK_EQ(r.p.epoch, 8u); CHECK_NEAR(r.p.p.x, r.x, 1e-6);
     r.clock = 1; r.go(1, 0, 0.04); CHECK_EQ(r.p.epoch, 9u); CHECK_EQ(Odometry(0).epoch(), 1u);
 }
+TEST(it_stands) {
+    Odometry o{3}; chair::PoseAt p, at; OdomSample s; s.t_ns = 1000000000ull; s.v = 0.2f; s.x = 1; CHECK(o.add(s, p));
+    const auto go = [&](double x, double h, float v, bool stands) { s.t_ns += 50000000ull; s.boot_ms += 50; s.x = x; s.heading = h; s.v = v; s.stands = stands; CHECK(o.add(s, p)); };
+    go(1.01, 0, 0.2f, false); at = p;
+    for (int i = 1; i <= 400; ++i) { go(1.01 - 0.002 * i, 0.0005 * i, -0.03f, true); CHECK(p.p.x == at.p.x && p.p.heading == at.p.heading && p.v == 0 && p.w == 0); }      // the estimate walks 80 cm
+    CHECK(p.sigma_xy < 0.03f); CHECK_EQ(p.epoch, at.epoch);
+    double x = 1.01 - 0.8; const double x0 = p.p.x; for (int i = 0; i < 20; ++i) { x += 0.02; go(x, 0.2, 0.4f, false); }      // and goes on from where it stood
+    CHECK_NEAR(std::hypot(p.p.x - x0, p.p.y), 0.4, 0.06); CHECK_EQ(p.epoch, at.epoch);
+}
 TEST(samples_that_say_nothing) {
     Run r; r.go(1, 0, 1); chair::PoseAt q; OdomSample s = r.now(1, 0); CHECK(!r.o.add(s, q)); s.boot_ms += 40; CHECK(!r.o.add(s, q)); s.t_ns += 40000000;
     OdomSample b = s; b.t_ns = 0; CHECK(!r.o.add(b, q)); b = s; b.x = std::numeric_limits<double>::quiet_NaN(); CHECK(!r.o.add(b, q)); b = s; b.boot_ms -= 200; CHECK(!r.o.add(b, q)); CHECK(r.o.add(s, q));

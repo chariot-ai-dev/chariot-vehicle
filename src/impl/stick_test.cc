@@ -38,6 +38,29 @@ TEST(no_stick_in_the_controller) {      // the driver and the brake are told all
     Bench b; b.up(); b.at(1100); send(b, {0, 0, false, false, false, 4});
     const auto s = stick_now(b.t, b.now); CHECK(!s.link && !s.button && s.driver == Driver::self && !s.brake_closed);
 }
+TEST(the_brake_is_known_after_a_restart) {       // this process started later than the controller's text
+    Bench b; b.up(); CHECK(b.t.state().brake == Brake::UNKNOWN); b.at(1100); send(b, {0, 0, false, false, true, 1}); CHECK(b.t.state().brake == Brake::SET);
+    b.at(1120); send(b, {0, 0, false, false, false, 1}); CHECK(b.t.state().brake == Brake::RELEASED);
+}
+TEST(stands) {
+    Bench b; b.up(); b.at(1100); CHECK(!b.t.stands().told() && !b.t.stands().at(b.now));
+    send(b, 1, b.ctl(), "STANDS"); CHECK(b.t.stands().told() && b.t.stands().at(b.now)); CHECK(b.t.stands().at(b.now + 250) && !b.t.stands().at(b.now + 251));
+    const uint32_t old = b.ctl(); b.at(1120); send(b, 0, b.ctl(), "STANDS"); CHECK(!b.t.stands().at(b.now)); send(b, 1, old, "STANDS"); CHECK(!b.t.stands().at(b.now));      // a late one
+    for (uint32_t w : {2u, 3u, 0xffffffffu, 0x80000001u, 0x10000000u}) {
+        b.at(b.now + 20); send(b, 1, b.ctl(), "STANDS"); CHECK(b.t.stands().at(b.now)); b.at(b.now + 20); send(b, w, b.ctl(), "STANDS"); CHECK(!b.t.stands().at(b.now));
+    }
+    b.at(b.now + 20); send(b, 1, b.ctl(), "STAND"); send(b, 1, b.ctl(), "STANDSTILL"); CHECK(!b.t.stands().at(b.now)); CHECK(nothing(stick_now(b.t, b.now), b.now));      // and it is no stick
+}
+TEST(an_older_controller_never_stands) {        // whatever stands in the four bits above the driver
+    Bench b; b.up(); b.at(1100);
+    for (unsigned n = 0; n < 32; ++n) { b.at(b.now + 20); send(b, {0, 0, true, false, n > 15, 1, n & 15}); CHECK(b.t.stick().at(b.now) && !b.t.stands().told() && !b.t.stands().at(b.now)); }
+}
+TEST(one_line_on_each_connection) {
+    mavcore::StandsNotice n; const auto old = [](const char* s) { return s && std::strstr(s, "older") != nullptr; };
+    CHECK(!n.due(false, false, 0) && !n.due(true, false, 1000) && !n.due(true, false, 3999)); CHECK(old(n.due(true, false, 4000)));
+    for (uint64_t t = 4010; t < 20000; t += 10) CHECK(!n.due(true, t > 9000, t));
+    CHECK(!n.due(false, false, 20000)); const char* s = n.due(true, true, 20010); CHECK(s && !old(s)); CHECK(!n.due(true, false, 30000));
+}
 TEST(silence) {
     Bench b; b.up(); CHECK(nothing(stick_now(b.t, b.now), b.now));          // never a word
     b.at(1100); send(b, {500, 0, true, true, false, 2});
